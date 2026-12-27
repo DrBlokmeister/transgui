@@ -1,3 +1,38 @@
+5.19.0b8 (Dec 26, 2026)
+ - Refresh changing transfers and selected tracker details frequently, with regular full reconciliation.
+ - Show session and per-torrent speed history, activity and tracker diagnostics.
+
+5.19.0b7 (Dec 26, 2026)
+ - Add a reversible Classic layout, system, light and dark themes, density and side inspector options.
+ - Add collapsible filter groups, removable filters, match counts, pinned names and flat progress bars.
+
+5.19.0b6 (Dec 26, 2026)
+ - Save per-connection views and column layouts, combine search rules and inspect tracker health.
+ - Review bulk moves and removals, and add, remove or replace labels with a preview.
+
+5.19.0b5 (Dec 26, 2026)
+ - Filter loaded torrents locally, preserve the current view during adds, and focus search with Ctrl+F.
+ - Run transfer commands and move confirmation in the background. Discard outdated detail replies.
+ - Patch file progress in place and avoid redundant piece rendering and selection totals.
+
+5.19.0b4 (Dec 23, 2026)
+ - Avoid repainting the full torrent grid when only a few values change.
+ - Update seeding time directly while preserving speed averages and sorting.
+ - Reuse unchanged table values during background refreshes.
+
+5.19.0b3 (Dec 23, 2026)
+ - Combine sidebar filters with Ctrl and Shift. Keep selections across refreshes.
+ - Reuse identical torrent responses and reduce copying of table responses.
+
+5.19.0b2 (Dec 23, 2026)
+ - Refresh changed torrent cells and preserve selection and sorting.
+ - Refresh all fields after reconnect and when filters change.
+ - Cancel obsolete destination lookups and serialize them on the RPC worker.
+
+5.19.0b1
+ - Add refresh diagnostics and pause automatic list updates in the add dialog.
+ - Look up free space in the background.
+
 5.18.0 (Oct 11, 2019)
  - Enable smart linking (#1252)
  - Add basic snap package files (#1109)

@@ -43,13 +43,23 @@ uses
   Graphics, Dialogs, ComCtrls, Menus, ActnList, LCLVersion,
   httpsend, StdCtrls, fpjson, jsonparser, ExtCtrls, rpc, syncobjs, variants, varlist, IpResolver,
   zipper, ResTranslator, VarGrid, StrUtils, LCLProc, Grids, BaseForm, utils, AddTorrent, Types,
-  LazFileUtils, LazUTF8, StringToVK, passwcon, GContnrs,lineinfo, RegExpr, Performance, TorrentUpdate;
+  LazFileUtils, LazUTF8, StringToVK, passwcon, lineinfo, RegExpr, Performance, TorrentUpdate, TorrentFilter, SearchCache, SmartViews, Appearance, ImgList, TransferHistory;
 
 const
   AppName = 'Transmission Remote GUI';
-  AppVersion = '5.19.0b1';
+  AppVersion = '5.19.0b8';
 
 resourcestring
+  sInProgress = '%s in progress (%d pending)';
+  sCommandDone = '%s completed';
+  sCommandFailed = '%s failed: %s';
+  sCommandCancelled = '%s cancelled';
+  sMovePreview = 'Move the selected data to %s?';
+  sLocationPreview = 'Set the selected torrents to use %s without moving data?';
+  sReviewSelection = 'Review selection';
+  sSelectionTotal = '%d torrents, total size %s';
+  sUnknownSizes = '%d sizes unknown';
+  sPinName = 'Pin name column';
   sAll = 'All torrents';
   sWaiting = 'Waiting';
   sVerifying = 'Verifying';
@@ -150,14 +160,6 @@ resourcestring
   sPrivateOff = 'OFF';
 
 type
-
-  { TMyHashMap example from hashmapdemo }
-  TMyHashMap = class(specialize TGenHashMap<Integer, Integer>)
-    function DefaultHashKey(const Key: Integer): Integer; override;
-    function DefaultKeysEqual(const A, B: Integer): Boolean; override;
-    function DefaultKeyToString(const Key: Integer): String; override;
-    function DefaultItemToString(const Item: Integer): String; override;
-  end;
 
   // for torrent folder
   FolderData = class
@@ -683,7 +685,8 @@ type
     FLastDone: double;
     FCurConn: string;
     FPathMap: TStringList;
-    FLastFilerIndex: integer;
+    FLastFilterIndex: Integer;
+    FRestoringFilters: Boolean;
     FFilterChanged: boolean;
     FCurDownSpeedLimit: integer;
     FCurUpSpeedLimit: integer;
@@ -717,14 +720,47 @@ type
     FFilesTree: TFilesTree;
     FFilesCapt: string;
     FCalcAvg: boolean;
-    FLastDynamicTorrents: TTorrentSnapshots;
+    FSpeedSamplesLeft: array of Byte;
+    FLastCalcAvg: Boolean;
+    FLastDownSpeed, FLastUpSpeed: Int64;
+    FLastDownCount, FLastSeedCount: Integer;
+    FLimitsChanged: Boolean;
     FPasswords: TStringList;
     FAppProps:TApplicationProperties;
+    FSearchRows: TSearchRows;
+    FQueryMatches: array of Boolean;
+    FCommandText: string;
+    FCommandExpires, FFailureExpires: QWord;
+    FPieceColor, FPieceBackground: TColor;
+    FPieceMode: Boolean;
+
+    FHistory: TTransferHistory;
+    FHaveSnapshot: Boolean;
+    FPinName: TMenuItem;
+    {$I appearance_private.inc}
+    procedure InitializeHistory;
+    procedure ShowHistory(Sender: TObject);
+    procedure ShowTrackerHosts(Sender: TObject);
+    procedure UpdateNamePin;
+    procedure ToggleNamePin(Sender: TObject);
+  private
+    {$I smartviews_decl.inc}
+    function ConfirmSelection(const Ids: Variant; const Question: string): Boolean;
+    function SearchRow(Index: Integer): TSearchRow;
+    function KeyAt(Index: Integer): TGroupKey;
+    procedure CaptureFilters(Selection: TTorrentFilter);
+    procedure RestoreFilters(Selection: TTorrentFilter; const Focus: TGroupKey);
+    function MatchesFilter(Selection: TTorrentFilter; Index: Integer): Boolean;
+    procedure RenderFilteredGrid(Restored: TTorrentFilter; RefreshExisting: Boolean);
+    procedure ApplyLocalFilters;
+    procedure CommandNotice(const ACaption, ErrorText: string; State: TCommandState; Pending: Integer);
+
 
     procedure UpdateUI;
     procedure UpdateUIRpcVersion(RpcVersion: integer);
     function DoConnect: boolean;
     procedure DoCreateOutZipStream(Sender: TObject; var AStream: TStream; AItem: TFullZipFileEntry);
+    procedure SelectStatusFilter(Index: Integer);
     procedure DoDisconnect;
     procedure DoOpenFlagsZip(Sender: TObject; var AStream: TStream);
     procedure TorrentProps(PageNo: integer);
@@ -784,7 +820,7 @@ type
     function SelectTorrent(TorrentId, TimeOut: integer): integer;
     procedure OpenCurrentTorrent(OpenFolderOnly: boolean; UserDef: boolean=false);
   public
-    procedure FillTorrentsList(list: TJSONArray);
+    function FillTorrentsList(list: TJSONArray; var Delta: TTorrentDelta): Boolean;
     procedure FillPeersList(list: TJSONArray);
     procedure FillFilesList(ATorrentId: integer; list, priorities, wanted: TJSONArray; const DownloadDir: WideString);
     procedure FillGeneralInfo(t: TJSONObject);
@@ -854,6 +890,7 @@ const
   idxSizeLeft = 23;
   idxPrivate = 24;
   idxLabels = 25;
+  idxHealth = 26;
 
   idxTag = -1;
   idxSeedsTotal = -2;
@@ -862,7 +899,8 @@ const
   idxDeleted = -5;
   idxDownSpeedHistory = -6;
   idxUpSpeedHistory = -7;
-  TorrentsExtraColumns = 7;
+  idxHadIssue = -8;
+  TorrentsExtraColumns = 8;
 
   // Peers list
   idxPeerHost = 0;
@@ -914,11 +952,11 @@ const
 
   StatusFiltersCount = 8;
 
-  TorrentFieldsMap: array[idxName..idxLabels] of string =
+  TorrentFieldsMap: array[idxName..idxHealth] of string =
     ('', 'totalSize', '', 'status', 'peersSendingToUs,seeders',
     'peersGettingFromUs,leechers', '', '', 'eta', 'uploadRatio',
     'downloadedEver', 'uploadedEver', '', '', 'addedDate', 'doneDate', 'activityDate', '', 'bandwidthPriority',
-    '', '', 'queuePosition', 'secondsSeeding', 'leftUntilDone', 'isPrivate', 'labels');
+    '', '', 'queuePosition', 'secondsSeeding', 'leftUntilDone', 'isPrivate', 'labels', '');
 
   FinishedQueue = 1000000;
 
@@ -939,29 +977,6 @@ uses
   synacode, ConnOptions, clipbrd, DateUtils, TorrProps, DaemonOptions, About,
   ToolWin, download, ColSetup, AddLink, MoveTorrent, ssl_openssl_lib, AddTracker, lcltype,
   Options, ButtonPanel, BEncode, synautil, Math;
-
-  {TMyHashMap}
-  function TMyHashMap.DefaultHashKey(const Key: Integer): Integer;
-  begin
-    Result := Key;
-    if Odd(Result) then
-      Result := Result * 3;
-    end;
-
-  function TMyHashMap.DefaultKeysEqual(const A, B: Integer): Boolean;
-  begin
-    Result := A = B;
-  end;
-
-  function TMyHashMap.DefaultKeyToString(const Key: Integer): String;
-  begin
-    WriteStr(Result, Key);
-  end;
-
-  function TMyHashMap.DefaultItemToString(const Item: Integer): String;
-  begin
-    WriteStr(Result, Item);
-  end;
 
 const
   TR_STATUS_CHECK_WAIT_1   = ( 1 shl 0 ); // Waiting in queue to check files
@@ -1350,6 +1365,11 @@ var
   ts: TTextStyle;
 begin
   Progress:=double(Sender.Items[ADataCol, ARow]);
+  if Assigned(MainForm) and MainForm.ModernView and
+     ((Sender = MainForm.gTorrents) or (Sender = MainForm.lvFiles)) then begin
+    DrawFlatProgress(Sender.Canvas, ACellRect, Progress, MainForm.FPalette);
+    exit;
+  end;
   with Sender.Canvas do begin
     R:=ACellRect;
     FrameRect(R);
@@ -1548,6 +1568,7 @@ begin
   txTorrentHeader.Font.Size:=txTransferHeader.Font.Size;
   TrayIcon.Icon.Assign(Application.Icon);
   RpcObj:=TRpc.Create;
+  RpcObj.OnCommand:=@CommandNotice;
   RpcObj.InitSSL;
   FTorrents:=TVarList.Create(gTorrents.Columns.Count, 0);
   FTorrents.ExtraColumns:=TorrentsExtraColumns;
@@ -1687,7 +1708,6 @@ begin
                 LocalWatchTimer.Enabled := true;
             end;
   LoadColumns(gTorrents, 'TorrentsList');
-  TorrentColumnsChanged;
   LoadColumns(lvFiles, 'FilesList');
   LoadColumns(lvPeers, 'PeerList');
   LoadColumns(lvTrackers, 'TrackersList');
@@ -1716,6 +1736,7 @@ begin
   acFolderGrouping.Checked:=Ini.ReadBool('Interface', 'FolderGrouping', True);
   acLabelGrouping.Checked:=Ini.ReadBool('Interface', 'LabelGrouping', True);
   acTrackerGrouping.Checked:=Ini.ReadBool('Interface', 'TrackerGrouping', True);
+  TorrentColumnsChanged;
   FLinksFromClipboard:=Ini.ReadBool('Interface', 'LinksFromClipboard', True);
   Application.OnActivate:=@FormActivate;
   Application.OnException:=@ApplicationPropertiesException;
@@ -1827,8 +1848,51 @@ begin
                   Ini.WriteInteger('StatusBarPanels',IntToStr(i),Statusbar.Panels[i].Width);
   end;
   {$IF LCL_FULLVERSION >= 1080000}
-  PageInfo.Options := PageInfo.Options + [nboDoChangeOnSetIndex]
+  PageInfo.Options := PageInfo.Options + [nboDoChangeOnSetIndex];
   {$ENDIF}
+  InitSmartViews;
+  FPinName:=TMenuItem.Create(Self);
+  FPinName.Name:='miPinName';
+  FPinName.Caption:=sPinName;
+  FPinName.Checked:=Ini.ReadBool('Appearance', 'PinName', False);
+  FPinName.OnClick:=@ToggleNamePin;
+  miView.Add(FPinName);
+  InitializeAppearance;
+  InitializeHistory;
+end;
+
+procedure TMainForm.InitializeHistory;
+
+  procedure AddItem(const Key, Title: string; Mode: Integer);
+  var
+    Item: TMenuItem;
+  begin
+    Item:=TMenuItem.Create(Self);
+    Item.Name:=Key;
+    Item.Caption:=Title;
+    Item.Tag:=Mode;
+    if Mode < 0 then Item.OnClick:=@ShowTrackerHosts
+    else Item.OnClick:=@ShowHistory;
+    miView.Add(Item);
+  end;
+
+begin
+  FHistory:=TTransferHistory.Create(Self);
+  FHistory.PageControl:=PageInfo;
+  FHistory.SetTheme(FPalette, ModernView);
+  AddItem('miTransferHistory', shTransfers, 0);
+  AddItem('miActivityLog', shActivity, 2);
+  AddItem('miTrackerHosts', svHosts, -1);
+end;
+
+{$I trackerhosts.inc}
+
+procedure TMainForm.ShowHistory(Sender: TObject);
+begin
+  PageInfo.ActivePage:=FHistory;
+  FHistory.ShowMode(TMenuItem(Sender).Tag);
+  if not acInfoPane.Checked then acInfoPane.Execute
+  else PageInfoChange(nil);
 end;
 
 procedure TMainForm.FormDestroy(Sender: TObject);
@@ -1860,13 +1924,15 @@ begin
   end;
 
   DeleteFileUTF8(FRunFileName);
+  FreeSmartViews;
   FPasswords.Free;
   FResolver.Free;
   FTrackers.Free;
   FUnZip.Free;
-  RpcObj.Free;
+  FreeAndNil(RpcObj);
   FTorrentProgress.Free;
   FPathMap.Free;
+  ResizeSearchRows(FSearchRows, 0);
   FTorrents.Free;
   FPendingTorrents.Free;
   try
@@ -1890,8 +1956,10 @@ procedure TMainForm.FormShow(Sender: TObject);
 begin
   if not FMainFormShown then begin
     FMainFormShown:=True;
-    VSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'VSplitter', VSplitter.GetSplitterPosition));
-    HSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'HSplitter', HSplitter.GetSplitterPosition));
+    if not ModernView then begin
+      VSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'VSplitter', VSplitter.GetSplitterPosition));
+      HSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'HSplitter', HSplitter.GetSplitterPosition));
+    end;
     MakeFullyVisible;
   end;
   if not FStarted then
@@ -1902,6 +1970,7 @@ end;
 procedure TMainForm.lvFilterResize(Sender: TObject);
 begin
   lvFilter.Columns[0].Width:=lvFilter.ClientWidth;
+  if FFilterStrip <> nil then FFilterStrip.SidebarWidth:=Ord(panFilter.Visible)*panFilter.Width;
 end;
 
 procedure TMainForm.miAboutClick(Sender: TObject);
@@ -1988,15 +2057,17 @@ begin
   panFilter.Visible:=acFilterPane.Checked;
   HSplitter.Visible:=acFilterPane.Checked;
   HSplitter.Left:=panFilter.Width;
+  if FFilterStrip <> nil then FFilterStrip.SidebarWidth:=Ord(panFilter.Visible)*panFilter.Width;
   if lvFilter.Items.Count > 0 then
-    lvFilter.Row:=0;
+    SelectStatusFilter(fltAll);
 end;
 
 procedure TMainForm.acFolderGroupingExecute(Sender: TObject);
 begin
   acFolderGrouping.Checked:=not acFolderGrouping.Checked;
   Ini.WriteBool('Interface', 'FolderGrouping', acFolderGrouping.Checked);
-  RpcObj.RefreshNow:=RpcObj.RefreshNow + [rtTorrents];
+  FFilterChanged:=True;
+  RpcObj.Schedule([rtTorrents]);
 end;
 
 procedure TMainForm.acForceStartTorrentExecute(Sender: TObject);
@@ -2013,7 +2084,8 @@ procedure TMainForm.acInfoPaneExecute(Sender: TObject);
 begin
   acInfoPane.Checked:=not acInfoPane.Checked;
   PageInfo.Visible:=acInfoPane.Checked;
-  VSplitter.Top:=PageInfo.Top - VSplitter.Height;
+  if SideInspector then VSplitter.Left:=PageInfo.Left - VSplitter.Width
+  else VSplitter.Top:=PageInfo.Top - VSplitter.Height;
   VSplitter.Visible:=acInfoPane.Checked;
   if VSplitter.Visible then
     PageInfoChange(nil)
@@ -2025,7 +2097,7 @@ procedure TMainForm.acLabelGroupingExecute(Sender: TObject);
 begin
   acLabelGrouping.Checked:=not acLabelGrouping.Checked;
   Ini.WriteBool('Interface', 'LabelGrouping', acLabelGrouping.Checked);
-  RpcObj.RefreshNow:=RpcObj.RefreshNow + [rtTorrents];
+  TorrentColumnsChanged;
 end;
 
 procedure TMainForm.acMenuShowExecute(Sender: TObject);
@@ -2045,12 +2117,10 @@ var
   req: TJSONObject;
   aids: TJSONArray;
   args: TJSONObject;
-  ok: boolean;
-  t: TDateTime;
+  Connection: QWord;
 begin
-  if gTorrents.Items.Count = 0 then
-    exit;
-  AppBusy;
+  if gTorrents.Items.Count = 0 then exit;
+  Connection:=RpcObj.ConnectionGeneration;
   with TMoveTorrentForm.Create(Self) do
   try
     gTorrents.Tag:=1;
@@ -2072,10 +2142,12 @@ begin
 
 
     Caption:=Caption + ' - ' + s;
-    AppNormal;
-    if ShowModal = mrOk then begin
-      Application.ProcessMessages;
-      AppBusy;
+    if (ShowModal = mrOk) and (Connection = RpcObj.ConnectionGeneration) then begin
+      if VarArrayHighBound(ids, 1) > 0 then begin
+        if cbMoveData.Checked then s:=sMovePreview else s:=sLocationPreview;
+        if not MainForm.ConfirmSelection(ids, Format(s, [edTorrentDir.Text])) then exit;
+      end;
+      if Connection <> RpcObj.ConnectionGeneration then exit;
       req:=TJSONObject.Create;
       try
         req.Add('method', 'torrent-set-location');
@@ -2087,34 +2159,10 @@ begin
         args.Add('location', TJSONString.Create(UTF8Decode(edTorrentDir.Text)));
         args.Add('move', cbMoveData.Checked);
         req.Add('arguments', args);
-        args:=RpcObj.SendRequest(req, False);
-        args.Free;
+        if RpcObj.QueueCommand(req, StripHotkey(acMoveTorrent.Caption), True) then
+          SaveDownloadDirs(edTorrentDir, 'LastMoveDir');
       finally
         req.Free;
-      end;
-      gTorrents.Tag:=0;
-      AppNormal;
-      if args = nil then
-        CheckStatus(False)
-      else begin
-        SaveDownloadDirs(edTorrentDir, 'LastMoveDir');
-        ok:=False;
-        t:=Now;
-        with gTorrents do
-          while not ok and not Application.Terminated and (Now - t < 20/SecsPerDay) do begin
-            RpcObj.RequestFullInfo:=True;
-            DoRefresh(True);
-            Sleep(200);
-            Application.ProcessMessages;
-            ok:=True;
-            for i:=0 to Items.Count - 1 do
-              if RowSelected[i] then begin
-                if VarIsEmpty(Items[idxPath, i]) or (AnsiCompareText(UTF8Encode(widestring(Items[idxPath, i])), edTorrentDir.Text) <> 0) then begin
-                  ok:=False;
-                  break;
-                end;
-              end;
-          end;
       end;
     end;
   finally
@@ -2277,13 +2325,17 @@ begin
   finally
     req.Free;
   end;
-  RpcObj.RefreshNow:=RpcObj.RefreshNow + [rtSession];
+  RpcObj.Schedule([rtSession]);
   AppNormal;
 end;
 
 procedure TMainForm.acBigToolbarExecute(Sender: TObject);
 begin
   acBigToolbar.Checked:=not acBigToolbar.Checked;
+  if ModernView then begin
+    ApplyAppearanceToolbar;
+    exit;
+  end;
   if acBigToolbar.Checked then begin
     MainToolBar.ButtonWidth:= Ini.ReadInteger('MainForm','BigToolBarHeight',64);
     MainToolBar.ButtonHeight:= MainToolBar.ButtonWidth;
@@ -2341,7 +2393,7 @@ var
     RpcObj.Status:='';
     s:='';
     if TorrentId <> 0 then begin
-      i:=SelectTorrent(TorrentId, 2000);
+      i:=gTorrents.Items.IndexOf(idxTorrentId, TorrentId);
       if i >= 0 then
         s:=Format(': %s', [UTF8Encode(widestring(gTorrents.Items[idxName, i]))]);
 
@@ -2454,8 +2506,6 @@ var
             raise Exception.Create('Torrent not found.');
           tt:=t.Objects[0] as TJSONObject;
           i:=tt.Integers['id'];
-          if TorrentId = 0 then
-            SelectTorrent(i, 2000);
           TorrentId:=i;
           trackers:=tt.Arrays['trackers'];
           // Deleting existing trackers from the list
@@ -2673,9 +2723,6 @@ begin
           req.Free;
         end;
 
-        lvFilter.Row:=0;
-        edSearch.Text:='';
-
         args:=TJSONObject.Create;
         args.Add('paused', True);
         i:=Ini.ReadInteger(IniSec, 'PeerLimit', 0);
@@ -2844,7 +2891,7 @@ begin
           if cbStartTorrent.Checked then
             TorrentAction(id, 'torrent-start');
 
-          SelectTorrent(id, 2000);
+          DoRefresh(True);
 
           id:=0;
           if (Ini.ReadBool('Interface', 'DeleteTorrentFile', False) and not IsProtocolSupported(FileName)) or (FWatchDownloading) then
@@ -2996,6 +3043,7 @@ end;
 
 procedure TMainForm.BeforeCloseApp;
 begin
+  SaveAppearance;
   if WindowState = wsNormal then begin
     Ini.WriteInteger('MainForm', 'Left', Left);
     Ini.WriteInteger('MainForm', 'Top', Top);
@@ -3005,9 +3053,9 @@ begin
   if WindowState <> wsMinimized then
     Ini.WriteInteger('MainForm', 'State', integer(WindowState));
 
-  if VSplitter.Visible then
+  if not ModernView and VSplitter.Visible then
     Ini.WriteInteger('MainForm', 'VSplitter', VSplitter.GetSplitterPosition);
-  if HSplitter.Visible then
+  if not ModernView and HSplitter.Visible then
     Ini.WriteInteger('MainForm', 'HSplitter', HSplitter.GetSplitterPosition);
 
   Ini.WriteBool('MainForm', 'FilterPane', acFilterPane.Checked);
@@ -3108,7 +3156,12 @@ begin
           s:=s + TorrentFieldsMap[ID - 1];
         end;
       end;
+  // Local queries can reference hidden columns. Keep one stable field set.
+  if s <> '' then s:=s + ',';
+  s:=s + SmartFields;
+  UpdateNamePin;
   RpcObj.TorrentFields:=s;
+  FFilterChanged:=True;
   DoRefresh(True);
 end;
 
@@ -3243,9 +3296,9 @@ end;
 procedure TMainForm.DoRefresh(All: boolean);
 begin
   if All then
-    RpcObj.RefreshNow:=RpcObj.RefreshNow + [rtTorrents, rtDetails]
+    RpcObj.Schedule([rtTorrents, rtDetails])
   else
-    RpcObj.RefreshNow:=RpcObj.RefreshNow + [rtDetails];
+    RpcObj.Schedule([rtDetails]);
 end;
 
 procedure TMainForm.acDisconnectExecute(Sender: TObject);
@@ -3597,7 +3650,7 @@ begin
       finally
         req.Free;
       end;
-      RpcObj.RefreshNow:=RpcObj.RefreshNow + [rtSession];
+      RpcObj.Schedule([rtSession]);
       AppNormal;
     end;
   finally
@@ -3710,67 +3763,8 @@ begin
 end;
 
 procedure TMainForm.acSetLabelsExecute(Sender: TObject);
-var
-  ids: variant;
-  i: integer;
-  input, s: string;
-  req: TJSONObject;
-  aids: TJSONArray;
-  alabels: TJSONArray;
-  slabels: TStringList;
-  args: TJSONObject;
 begin
-  if gTorrents.Items.Count = 0 then
-    exit;
-  gTorrents.Tag:=1;
-  gTorrents.EnsureSelectionVisible;
-  if gTorrents.SelCount = 0 then
-    gTorrents.RowSelected[gTorrents.Row]:=True;
-  ids:=GetSelectedTorrents;
-  i:=gTorrents.Items.IndexOf(idxTorrentId, ids[0]);
-  if VarIsEmpty(gTorrents.Items[idxPath, i]) then
-    exit;
-  if InputQuery('Set labels',
-      'This will overwrite any existing labels.' + sLineBreak +
-      'You can set multiple labels separated by a comma or leave empty to clear labels.',
-      input) then begin
-    AppBusy;
-    req := TJSONObject.Create;
-    args := TJSONObject.Create;
-    aids := TJSONArray.Create;
-    alabels := TJSONArray.Create;
-    slabels := TStringList.Create;
-    try
-      req.Add('method', 'torrent-set');
-      for i:=VarArrayLowBound(ids, 1) to VarArrayHighBound(ids, 1) do
-            aids.Add(integer(ids[i]));
-      args.Add('ids', aids);
-      if trim(input) <> '' then begin
-        SplitRegExpr(',', input, slabels);
-        slabels.Sort;
-      end;
-      for s in slabels do begin
-        alabels.Add(trim(s));
-      end;
-      args.Add('labels', alabels);
-      req.Add('arguments', args);
-      args := RpcObj.SendRequest(req, False);
-      args.Free;
-    finally
-      req.Free;
-      AppNormal;
-    end;
-    if args = nil then
-      CheckStatus(False)
-    else begin
-      RpcObj.RequestFullInfo:=True;
-      DoRefresh(True);
-      Sleep(200);
-      Application.ProcessMessages;
-    end;
-
-  end;
-  gTorrents.Tag:=0;
+  EditBulkLabels;
 end;
 
 procedure TMainForm.acSetupColumnsExecute(Sender: TObject);
@@ -3859,7 +3853,8 @@ begin
           StatusBar.Panels[6].Text:= '';
           StatusBar.Panels[7].Text:= '';
         end;
-        Ini.WriteBool('MainForm','StatusBarSizes',acStatusBarSizes.Checked);
+  Ini.WriteBool('MainForm','StatusBarSizes',acStatusBarSizes.Checked);
+  TorrentColumnsChanged;
 end;
 
 procedure TMainForm.acStopAllTorrentsExecute(Sender: TObject);
@@ -4207,7 +4202,8 @@ procedure TMainForm.acTrackerGroupingExecute(Sender: TObject);
 begin
   acTrackerGrouping.Checked:=not acTrackerGrouping.Checked;
   Ini.WriteBool('Interface', 'TrackerGrouping', acTrackerGrouping.Checked);
-  RpcObj.RefreshNow:=RpcObj.RefreshNow + [rtTorrents];
+  FFilterChanged:=True;
+  RpcObj.Schedule([rtTorrents]);
 end;
 
 procedure TMainForm.acUpdateBlocklistExecute(Sender: TObject);
@@ -4243,8 +4239,10 @@ procedure TMainForm.acVerifyTorrentExecute(Sender: TObject);
 var
   ids: variant;
   s: string;
+  Connection: QWord;
 begin
   if gTorrents.Items.Count = 0 then exit;
+  Connection:=RpcObj.ConnectionGeneration;
   gTorrents.Tag:=1;
   try
     gTorrents.EnsureSelectionVisible;
@@ -4258,7 +4256,7 @@ begin
   finally
     gTorrents.Tag:=0;
   end;
-  TorrentAction(ids, 'torrent-verify');
+  if Connection = RpcObj.ConnectionGeneration then TorrentAction(ids, 'torrent-verify');
 end;
 
 procedure TMainForm.ApplicationPropertiesEndSession(Sender: TObject);
@@ -4330,9 +4328,8 @@ end;
 
 procedure TMainForm.edSearchChange(Sender: TObject);
 begin
-  DoRefresh(True);
-  if edSearch.Text=  '' then tbSearchCancel.Enabled:=false
-                    else tbSearchCancel.Enabled:=true;
+  ApplyLocalFilters;
+  tbSearchCancel.Enabled:=edSearch.Text <> '';
 end;
 
 procedure TMainForm.edSearchKeyDown(Sender: TObject; var Key: Word;
@@ -4359,6 +4356,15 @@ procedure TMainForm.FormKeyDown(Sender: TObject; var Key: Word;
 var
   Keypressed: Word;
 begin
+    if (Shift = [ssCtrl]) and (Key = VK_F) and edSearch.Enabled then begin
+      if not acToolbarShow.Checked then acToolbarShow.Execute;
+      if edSearch.CanFocus then begin
+        edSearch.SetFocus;
+        edSearch.SelectAll;
+        Key:=0;
+      end;
+      exit;
+    end;
     if (Shift = [ssAlt]) and not (MainForm.ActiveControl is TVarGridStringEditor) then
     begin
       Keypressed := Key;
@@ -4369,14 +4375,7 @@ begin
           VK_K: PageInfo.PageIndex:=1;
           VK_P: PageInfo.PageIndex:=2;
           VK_F: PageInfo.PageIndex:=3;
-          VK_1: lvFilter.Row:=fltAll;
-          VK_2: lvFilter.Row:=fltDown;
-          VK_3: lvFilter.Row:=fltDone;
-          VK_4: lvFilter.Row:=fltActive;
-          VK_5: lvFilter.Row:=fltInactive;
-          VK_6: lvFilter.Row:=fltStopped;
-          VK_7: lvFilter.Row:=fltError;
-          VK_8: lvFilter.Row:=fltWaiting;
+          VK_1..VK_8: SelectStatusFilter(Keypressed - VK_1);
         else Key := KeyPressed;
         end;
     end;
@@ -4409,6 +4408,9 @@ begin
     case ADataCol of
       idxStatus:
         Text:=GetTorrentStatus(ARow);
+      idxHealth:
+        if not (gdSelected in AState) and TrackerIssue(SearchRow(Integer(Sender.Items[idxTag, ARow]))) then
+          Sender.Canvas.Font.Style:=Sender.Canvas.Font.Style + [fsBold];
       idxSize, idxDownloaded, idxUploaded, idxSizeToDowload, idxSizeLeft:
         Text:=GetHumanSize(Sender.Items[ADataCol, ARow], 0, '?');
       idxDone:
@@ -4472,12 +4474,17 @@ begin
       i:=gTorrents.Items[idxTorrentId, gTorrents.Row]
     else
       i:=0;
+    if FHistory <> nil then begin
+      if i = 0 then FHistory.SelectTorrent(0, '')
+      else FHistory.SelectTorrent(i, UTF8Encode(WideString(gTorrents.Items[idxName, gTorrents.Row])));
+    end;
     if RpcObj.CurTorrentId = i then
       exit;
     RpcObj.CurTorrentId:=i;
   finally
     RpcObj.Unlock;
     if acStatusBarSizes.Checked then StatusBarSizes;
+    UpdateAppearanceCount;
   end;
 
   ClearDetailsInfo(GetPageInfoType(PageInfo.ActivePage));
@@ -4550,22 +4557,26 @@ begin
       continue;
     if Pos(s, Trim(UTF8UpperCase(UTF8Encode(widestring(v))))) > 0 then begin
       ARow:=i;
-      break;
+      exit;
     end;
   end;
+  ARow:=-1;
 end;
 
 procedure TMainForm.gTorrentsResize(Sender: TObject);
 begin
   if not FStarted then begin
-    VSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'VSplitter', VSplitter.GetSplitterPosition));
-    HSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'HSplitter', HSplitter.GetSplitterPosition));
+    if not ModernView then begin
+      VSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'VSplitter', VSplitter.GetSplitterPosition));
+      HSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'HSplitter', HSplitter.GetSplitterPosition));
+    end;
   end;
 end;
 
 procedure TMainForm.gTorrentsSetEditText(Sender: TObject; ACol, ARow: Integer; const Value: string);
 begin
   if RenameTorrent(gTorrents.Items[idxTorrentId, ARow], UTF8Encode(widestring(gTorrents.Items[idxName, ARow])), Trim(Value)) then begin
+    FFilterChanged:=True;
     gTorrents.Items[idxName, ARow]:=UTF8Decode(Trim(Value));
     FFilesTree.Clear;
   end;
@@ -4611,6 +4622,9 @@ var
   p: string;
   i, lvl, len: integer;
 begin
+  if (gTorrents.Items.Count = 0) or (PageInfo.ActivePage <> tabFiles) or
+     (ARow < 0) or (ARow >= FFiles.Count) or
+     not RpcObj.CanEditFiles(gTorrents.Items[idxTorrentId, gTorrents.Row]) then exit;
   p:=FFilesTree.GetFullPath(ARow, False);
   if RenameTorrent(gTorrents.Items[idxTorrentId, gTorrents.Row], p, Trim(Value)) then begin
     FFiles[idxFileName, ARow]:=UTF8Decode(Trim(Value));
@@ -4650,7 +4664,7 @@ begin
       7: ImageIndex:=imgWaiting
       else
         if Text <> '' then
-          if VarIsNull(Sender.Items[-1, ARow]) then
+          if Sender.Items[-2, ARow] = Ord(gkTracker) then
             ImageIndex:=5
           else begin
             t:=Integer(Sender.Items[-2, ARow]);
@@ -4663,14 +4677,37 @@ begin
   end;
 end;
 
-procedure TMainForm.lvFilterClick(Sender: TObject);
+procedure TMainForm.SelectStatusFilter(Index: Integer);
 begin
-  if VarIsNull(lvFilter.Items[0, lvFilter.Row]) then
-    if (FLastFilerIndex > lvFilter.Row) or (lvFilter.Row = lvFilter.Items.Count - 1) then
-      lvFilter.Row:=lvFilter.Row - 1
-    else
-      lvFilter.Row:=lvFilter.Row + 1;
-  FLastFilerIndex:=lvFilter.Row;
+  lvFilter.RemoveSelection;
+  lvFilter.Row:=Index;
+  lvFilterClick(nil);
+end;
+
+procedure TMainForm.lvFilterClick(Sender: TObject);
+var
+  I: Integer;
+begin
+  if FRestoringFilters or (lvFilter.Row < 0) or not lvFilter.Enabled then exit;
+  ClearSmartFilters;
+  if VarIsNull(lvFilter.Items[0, lvFilter.Row]) then begin
+    I:=lvFilter.Row;
+    if FLastFilterIndex <= I then
+      while (I < lvFilter.Items.Count) and VarIsNull(lvFilter.Items[0, I]) do Inc(I);
+    if I >= lvFilter.Items.Count then I:=lvFilter.Row;
+    while (I > 0) and VarIsNull(lvFilter.Items[0, I]) do Dec(I);
+    lvFilter.Row:=I;
+  end;
+  if lvFilter.Row = fltAll then
+    lvFilter.RemoveSelection
+  else if lvFilter.SelCount > 0 then begin
+    lvFilter.RowSelected[fltAll]:=False;
+    for I:=StatusFiltersCount to lvFilter.Items.Count - 1 do
+      if VarIsNull(lvFilter.Items[0, I]) and lvFilter.RowSelected[I] then
+        lvFilter.RowSelected[I]:=False;
+  end;
+  FLastFilterIndex:=lvFilter.Row;
+  FFilterChanged:=True;
   FilterTimer.Enabled:=False;
   FilterTimer.Enabled:=True;
 end;
@@ -4681,6 +4718,11 @@ var
   i: integer;
   RR: TRect;
 begin
+  if ModernView then begin
+    ADefaultDrawing:=False;
+    DrawFilterRow(ARow, R);
+    exit;
+  end;
   ADefaultDrawing:=not VarIsNull(Sender.Items[0, ARow]);
   if ADefaultDrawing then exit;
 
@@ -4880,6 +4922,7 @@ begin
       with panGeneralInfo do
         ClientHeight:=Controls[ControlCount - 1].BoundsRect.Bottom + ChildSizing.TopBottomSpacing;
       panSearch.AutoSize:=False;
+      ArrangeInspector;
 
       if Ini.ReadBool('MainForm', 'FirstRun', True) then begin
         if not acResolveCountry.Checked then
@@ -4902,6 +4945,12 @@ begin
       end;
     end;
 
+    if (FCommandExpires <> 0) and (GetTickCount64 >= FCommandExpires) then begin
+      FCommandExpires:=0;
+      FCommandText:='';
+      StatusBar.Hint:='';
+      StatusBar.Panels[0].Text:=RpcObj.InfoStatus;
+    end;
     CheckAddTorrents;
 
     if RpcObj.Connected then
@@ -4957,9 +5006,7 @@ end;
 
 procedure TMainForm.FilterTimerTimer(Sender: TObject);
 begin
-  FilterTimer.Enabled:=False;
-  FFilterChanged:=True;
-  DoRefresh(True);
+  ApplyLocalFilters;
 end;
 
 procedure TMainForm.FormClose(Sender: TObject; var CloseAction: TCloseAction);
@@ -4992,6 +5039,11 @@ end;
 
 procedure TMainForm.PageInfoChange(Sender: TObject);
 begin
+  if (FHistory <> nil) and (PageInfo.ActivePage = FHistory) then begin
+    RpcObj.AdvInfo:=aiNone;
+    DetailsUpdated;
+    exit;
+  end;
   if PageInfo.ActivePage.Tag <> 0 then
     FDetailsWaitStart:=Now;
   RpcObj.Lock;
@@ -5011,6 +5063,7 @@ end;
 procedure TMainForm.TorrentsListTimerTimer(Sender: TObject);
 begin
   TorrentsListTimer.Enabled:=False;
+  if (FHistory <> nil) and (PageInfo.ActivePage = FHistory) then exit;
   if RpcObj.CurTorrentId <> 0 then
     FDetailsWaitStart:=Now;
   DoRefresh;
@@ -5181,7 +5234,7 @@ begin
   ClearDetailsInfo;
   gTorrents.Items.Clear;
   gTorrents.Enabled:=False;
-  gTorrents.Color:=clBtnFace;
+  gTorrents.Color:=ListColor(gTorrents, False);
   lvPeers.Enabled:=False;
   lvPeers.Color:=gTorrents.Color;
   lvFiles.Enabled:=False;
@@ -5220,6 +5273,17 @@ begin
   end;
 
   RpcObj.Disconnect;
+  FHaveSnapshot:=False;
+  if FHistory <> nil then FHistory.Reset;
+  ClearSmartFilters;
+  FQueryMatches:=nil;
+  ResizeSearchRows(FSearchRows, 0);
+  FCommandExpires:=0;
+  FFailureExpires:=0;
+  FCommandText:='';
+  StatusBar.Hint:='';
+  FSpeedSamplesLeft:=nil;
+  FFilterChanged:=True;
 
   RpcObj.InfoStatus:=sDisconnected;
   CheckStatus;
@@ -5227,6 +5291,7 @@ begin
   TrayIcon.Hint:=RpcObj.InfoStatus;
   gTorrents.Items.RowCnt:=0;
   FTorrents.RowCnt:=0;
+  lvFilter.RemoveSelection;
   lvFilter.Row:=0;
   lvFilter.Items.RowCnt:=StatusFiltersCount;
   TorrentsListTimer.Enabled:=False;
@@ -5236,6 +5301,7 @@ begin
   FCurDownSpeedLimit:=-2;
   FCurUpSpeedLimit:=-2;
   FillSpeedsMenu;
+  SynchronizeAppearance;
   tbConnect.Caption := Format(SConnectTo,['Transmission']);
 end;
 
@@ -5285,7 +5351,7 @@ begin
     txMagnetLink.Text := '';
   end;
   for i:=0 to PageInfo.PageCount - 1 do
-    PageInfo.Pages[i].Tag:=t;
+    if PageInfo.Pages[i] <> FHistory then PageInfo.Pages[i].Tag:=t;
 end;
 
 function TMainForm.SelectRemoteFolder(const CurFolder, DialogTitle: string): string;
@@ -5364,6 +5430,7 @@ begin
     else
     FReconnectTimeOut:=-1;
     FCurConn:=ActiveConnection;
+    ResetSmartViews;
     if FCurConn <> '' then
       DoConnect;
   end;
@@ -5663,13 +5730,172 @@ begin
   end;
 end;
 
-procedure TMainForm.FillTorrentsList(list: TJSONArray);
+function TMainForm.SearchRow(Index: Integer): TSearchRow;
+begin
+  Result:=FSearchRows[Integer(FTorrents[idxTag, Index]) - 1];
+end;
+
+function TMainForm.KeyAt(Index: Integer): TGroupKey;
+begin
+  if Index < StatusFiltersCount then begin
+    Result.Kind:=gkStatus;
+    Result.Value:=IntToStr(Index);
+  end
+  else begin
+    Result.Kind:=TGroupKind(Integer(lvFilter.Items[-2, Index]));
+    Result.Value:=UTF8Encode(WideString(lvFilter.Items[-1, Index]));
+  end;
+end;
+
+procedure TMainForm.CaptureFilters(Selection: TTorrentFilter);
 var
-  i, j, p, row, crow, id, StateImg: integer;
+  K: Integer;
+begin
+  for K:=1 to lvFilter.Items.Count - 1 do
+    if not VarIsNull(lvFilter.Items[0, K]) and
+      (lvFilter.RowSelected[K] or ((lvFilter.SelCount = 0) and (lvFilter.Row = K))) then
+      Selection.IncludeKey(KeyAt(K));
+end;
+
+procedure TMainForm.RestoreFilters(Selection: TTorrentFilter; const Focus: TGroupKey);
+var
+  K, Target: Integer;
+  Key: TGroupKey;
+begin
+  Target:=fltAll;
+  lvFilter.RemoveSelection;
+  for K:=1 to lvFilter.Items.Count - 1 do begin
+    if VarIsNull(lvFilter.Items[0, K]) then continue;
+    Key:=KeyAt(K);
+    if not Selection.Contains(Key) then continue;
+    if (Target = fltAll) or ((Key.Kind = Focus.Kind) and (Key.Value = Focus.Value)) then
+      Target:=K;
+    lvFilter.RowSelected[K]:=True;
+  end;
+  lvFilter.Row:=Target;
+  FLastFilterIndex:=Target;
+end;
+
+function TMainForm.MatchesFilter(Selection: TTorrentFilter; Index: Integer): Boolean;
+var
+  Statuses: TStatusFilters;
+  Status, Img: Integer;
+  Folder, Tracker: string;
+  Tags: TJSONArray;
+begin
+  Statuses:=[];
+  Status:=FTorrents[idxStatus, Index];
+  Img:=FTorrents[idxStateImg, Index];
+  if Status = TR_STATUS_DOWNLOAD then Include(Statuses, fltDown);
+  if (Img = imgDone) or (Status = TR_STATUS_SEED) then Include(Statuses, fltDone);
+  if (FTorrents[idxDownSpeed, Index] <> 0) or (FTorrents[idxUpSpeed, Index] <> 0) then Include(Statuses, fltActive)
+  else if not (Img in [imgStopped, imgDone]) then Include(Statuses, fltInactive);
+  if Img in [imgStopped, imgDone] then Include(Statuses, fltStopped);
+  if Img in [imgDownError, imgSeedError, imgError] then Include(Statuses, fltError);
+  if (Status = TR_STATUS_CHECK) or (Status = TR_STATUS_CHECK_WAIT) or
+    (Status = TR_STATUS_DOWNLOAD_WAIT) or (Status = TR_STATUS_SEED_WAIT) then Include(Statuses, fltWaiting);
+  Folder:=UTF8Encode(WideString(FTorrents[idxPath, Index]));
+  Tracker:=UTF8Encode(WideString(FTorrents[idxTracker, Index]));
+  Tags:=SearchRow(Index).Labels;
+  Result:=Selection.Matches(Statuses, Folder, Tracker, Tags);
+end;
+
+procedure TMainForm.RenderFilteredGrid(Restored: TTorrentFilter; RefreshExisting: Boolean);
+var
+  OldId, TopId, i, j, row: Integer;
+  SortStarted: QWord;
+begin
+  OldId:=RpcObj.CurTorrentId;
+  TopId:=0;
+  // A membership refresh (including an add from another client) may move
+  // both the selection and the top visible row. Preserve each by ID.
+  i:=gTorrents.TopRow - gTorrents.FixedRows;
+  if RefreshExisting and not FFilterChanged and (i >= 0) and (i < gTorrents.Items.Count) then
+    TopId:=gTorrents.Items[idxTorrentId, i];
+  PrepareSmartSearch;
+  SetLength(FQueryMatches, FTorrents.Count);
+  gTorrents.Items.BeginUpdate;
+  try
+    for i:=0 to gTorrents.Items.Count - 1 do
+      gTorrents.Items[idxTag, i]:=-1;
+
+    gTorrents.Items.Sort(idxTorrentId);
+
+    for i:=0 to FTorrents.Count - 1 do begin
+      FQueryMatches[i]:=SmartMatches(i);
+      if not FQueryMatches[i] or not MatchesFilter(Restored, i) then continue;
+
+      if not gTorrents.Items.Find(idxTorrentId, FTorrents[idxTorrentId, i], row) then
+        gTorrents.Items.InsertRow(row)
+      else if not RefreshExisting then begin
+        gTorrents.Items[idxTag, row]:=i;
+        continue;
+      end;
+      for j:=-TorrentsExtraColumns to FTorrents.ColCnt - 1 do
+        if (j <> idxDownSpeedHistory) and (j <> idxUpSpeedHistory) then
+          gTorrents.Items[j, row]:=FTorrents[j, i];
+      gTorrents.Items[idxTag, row]:=i;
+    end;
+
+    for i:=gTorrents.Items.Count - 1 downto 0 do
+      if gTorrents.Items[idxTag, i] = -1 then
+        gTorrents.Items.Delete(i);
+
+    SortStarted:=TimingStart;
+    gTorrents.Sort;
+    TimingLog(Format('Torrent grid sort: %d ms', [TimingElapsed(SortStarted)]));
+    if gTorrents.Items.Count > 0 then begin
+      if OldId <> 0 then begin
+        i:=gTorrents.Items.IndexOf(idxTorrentId, OldId);
+        if i >= 0 then
+          gTorrents.Row:=i
+        else
+          if FFilterChanged then
+            OldId:=0;
+      end;
+      if OldId = 0 then
+        gTorrents.Row:=0;
+    end;
+    FFilterChanged:=False;
+  finally
+    gTorrents.Items.EndUpdate;
+  end;
+  if TopId <> 0 then begin
+    i:=gTorrents.Items.IndexOf(idxTorrentId, TopId);
+    if i >= 0 then gTorrents.TopRow:=i + gTorrents.FixedRows;
+  end;
+  gTorrentsClick(nil);
+  SynchronizeAppearance;
+end;
+
+procedure TMainForm.ApplyLocalFilters;
+var
+  Selection: TTorrentFilter;
+begin
+  FilterTimer.Enabled:=False;
+  if FRestoringFilters or not gTorrents.Enabled then exit;
+  FFilterChanged:=True;
+  if gTorrents.Tag <> 0 then begin
+    FilterTimer.Enabled:=True;
+    exit;
+  end;
+  Selection:=TTorrentFilter.Create;
+  try
+    CaptureFilters(Selection);
+    ApplySmartFilters(Selection);
+    RenderFilteredGrid(Selection, False);
+  finally
+    Selection.Free;
+  end;
+end;
+
+function TMainForm.FillTorrentsList(list: TJSONArray; var Delta: TTorrentDelta): Boolean;
+var
+  i, j, p, row, id, StateImg: integer;
   t: TJSONObject;
   a: TJSONArray;
   f: double;
-  ExistingRow: boolean;
+  ExistingRow, HasIssue: boolean;
   s, ss: string;
 
   function GetTorrentValue(AIndex: integer; const AName: string; AType: integer): boolean;
@@ -5718,7 +5944,7 @@ var
       end
       else begin
         j:=Round((Now - cardinal(p[0])/SecsPerDay)/RpcObj.RefreshInterval);
-        if j = 0 then
+        if j < 1 then
           j:=1;
       end;
       p[0]:=integer(cardinal(Round(Now*SecsPerDay)));
@@ -5751,91 +5977,141 @@ var
       VarClear(History);
   end;
 
-  function BuildDynamicSnapshots: TTorrentSnapshots;
-  var
-    SnapshotIndex: Integer;
-    SnapshotTorrent: TJSONObject;
+  function CellChanged(const A, B: Variant): Boolean;
   begin
-    SetLength(Result, list.Count);
-    for SnapshotIndex:=0 to list.Count - 1 do begin
-      SnapshotTorrent:=list[SnapshotIndex] as TJSONObject;
-      Result[SnapshotIndex].Id:=SnapshotTorrent.Integers['id'];
-      Result[SnapshotIndex].Name:=SnapshotTorrent.Strings['name'];
-      Result[SnapshotIndex].Status:=SnapshotTorrent.Integers['status'];
-      Result[SnapshotIndex].RateDownload:=Round(SnapshotTorrent.Floats['rateDownload']);
-      Result[SnapshotIndex].RateUpload:=Round(SnapshotTorrent.Floats['rateUpload']);
-      Result[SnapshotIndex].LeftUntilDone:=Round(SnapshotTorrent.Floats['leftUntilDone']);
-      Result[SnapshotIndex].SizeWhenDone:=Round(SnapshotTorrent.Floats['sizeWhenDone']);
-      Result[SnapshotIndex].ErrorString:=SnapshotTorrent.Strings['errorString'];
-    end;
+    if VarType(A) <> VarType(B) then exit(True);
+    if VarIsEmpty(A) or VarIsNull(A) then exit(False);
+    Result:=A <> B;
   end;
 
+  function IsTransferring(ModelRow: Integer): Boolean;
+  begin
+    Result:=(FTorrents[idxDownSpeed, ModelRow] <> 0) or
+            (FTorrents[idxUpSpeed, ModelRow] <> 0);
+  end;
+
+  procedure PatchGrid;
+  var
+    GridRow, ModelRow, Source, Col, SortCol, SeedCol: Integer;
+    Changed, Resort, TotalsChanged: Boolean;
+    Dest: PVariant;
+  begin
+    SortCol:=gTorrents.SortColumn;
+    gTorrentsSortColumn(gTorrents, SortCol);
+    Resort:=False;
+    TotalsChanged:=False;
+    if Delta.Count = 0 then exit;
+    SeedCol:=gTorrents.DataColToCol(idxSeedingTime);
+    if (SeedCol >= 0) and not gTorrents.Columns[SeedCol].Visible then SeedCol:=-1;
+    for GridRow:=0 to gTorrents.Items.Count - 1 do begin
+      // Tags move with the row when the user changes sort order.
+      ModelRow:=gTorrents.Items[idxTag, GridRow];
+      Source:=Integer(FTorrents[idxTag, ModelRow]) - 1;
+      if not Delta.Dirty[Source] then continue;
+      if (Source < Length(Delta.SeedingOnly)) and Delta.SeedingOnly[Source] then begin
+        // Keep off-screen and hidden values current for later scrolling/sorting.
+        gTorrents.Items.ItemPtrs[idxSeedingTime, GridRow]^:=FTorrents[idxSeedingTime, ModelRow];
+        if SortCol = idxSeedingTime then Resort:=True;
+        if not Resort and (SeedCol >= 0) then
+          gTorrents.InvalidateCell(SeedCol, GridRow + gTorrents.FixedRows);
+        continue;
+      end;
+      Changed:=False;
+      for Col:=idxStateImg to FTorrents.ColCnt - 1 do begin
+        if Col = idxTag then continue;
+        Dest:=gTorrents.Items.ItemPtrs[Col, GridRow];
+        if CellChanged(Dest^, FTorrents.ItemPtrs[Col, ModelRow]^) then begin
+          Dest^:=FTorrents[Col, ModelRow];
+          Changed:=True;
+          if Col in [idxSize, idxSizeToDowload, idxSizeLeft] then TotalsChanged:=True;
+          // Name is the first tie breaker for all primary sorts.
+          if (Col = idxName) and (GridRow = gTorrents.Row) then
+            FHistory.SelectTorrent(FTorrents[idxTorrentId, ModelRow], UTF8Encode(WideString(Dest^)));
+          if (Col = SortCol) or (Col = idxName) then Resort:=True;
+        end;
+      end;
+      if Changed and not Resort then gTorrents.RefreshDataRow(GridRow);
+    end;
+    if Resort then gTorrents.Sort;
+    if TotalsChanged and acStatusBarSizes.Checked then StatusBarSizes;
+  end;
+
+
 var
-  FilterIdx, OldId: integer;
-  TrackerFilter, PathFilter, LabelFilter: string;
-  UpSpeed, DownSpeed: double;
-  DownCnt, SeedCnt, CompletedCnt, ActiveCnt, StoppedCnt, ErrorCnt, WaitingCnt, ft: integer;
+  Focus: TGroupKey;
+  Selection, Restored: TTorrentFilter;
+  UpSpeed, DownSpeed: Int64;
+  DownCnt, SeedCnt, CompletedCnt, ActiveCnt, StoppedCnt, ErrorCnt, WaitingCnt: integer;
   IsActive: boolean;
   Paths, Labels: TStringList;
   v: variant;
   FieldExists: array of boolean;
-  GridStarted, SortStarted, GroupingStarted: QWord;
+  GridStarted, GroupingStarted: QWord;
   RowsAdded, RowsRemoved: integer;
-  IncomingSnapshots: TTorrentSnapshots;
-  SnapshotUpdate: TTorrentUpdateResult;
+  FullModel, RebuildGrid, WasActive, TransferOnly: Boolean;
+  ModelStarted: QWord;
+  OldStatus, OldImage, OldPath, OldLabels, OldTracker, OldName: Variant;
 begin
+  Result:=False;
   RowsAdded:=0;
   RowsRemoved:=0;
   if gTorrents.Tag <> 0 then exit;
   if list = nil then begin
-    SetLength(FLastDynamicTorrents, 0);
     ClearDetailsInfo;
     exit;
   end;
-  IncomingSnapshots:=BuildDynamicSnapshots;
-  if (Length(FLastDynamicTorrents) > 0) and not RpcObj.RequestFullInfo then begin
-    SnapshotUpdate:=CompareSnapshots(FLastDynamicTorrents, IncomingSnapshots, tsNone, False);
-    if (Length(SnapshotUpdate.AddedIds) = 0) and
-      (Length(SnapshotUpdate.RemovedIds) = 0) and
-      (Length(SnapshotUpdate.ChangedIds) = 0) and not FFilterChanged then begin
-      FLastDynamicTorrents:=IncomingSnapshots;
-      TimingLog(Format('FillTorrentsList skipped: %d unchanged torrents', [list.Count]));
-      exit;
+  ModelStarted:=TimingStart;
+  FullModel:=Delta.Rebuild or (list.Count <> FTorrents.Count) or
+    (FLastCalcAvg <> FCalcAvg) or not gTorrents.Enabled;
+  RebuildGrid:=FullModel or FFilterChanged;
+  if not RebuildGrid and SmartDynamic then begin
+    // Time alone can change an idle rule, even on a byte-identical poll.
+    PrepareSmartSearch;
+    for i:=0 to High(FSmartQuery.Terms) do
+      if FSmartQuery.Terms[i].Field = sfIdle then begin
+        for j:=0 to FTorrents.Count - 1 do
+          if SmartMatches(j) <> FQueryMatches[j] then begin
+            RebuildGrid:=True;
+            break;
+          end;
+        break;
+      end;
+  end;
+  FLastCalcAvg:=FCalcAvg;
+  ResizeSearchRows(FSearchRows, list.Count);
+  SetLength(FSpeedSamplesLeft, list.Count);
+  if not FullModel then begin
+    // A speed transition continues to affect the moving average for 20 polls.
+    for i:=0 to list.Count - 1 do
+      if FSpeedSamplesLeft[i] > 0 then begin
+        Dec(FSpeedSamplesLeft[i]);
+        // Even the last pending sample must update the rolling average.
+        if i < Length(Delta.SeedingOnly) then Delta.SeedingOnly[i]:=False;
+        if not Delta.Dirty[i] then begin
+          Delta.Dirty[i]:=True;
+          Inc(Delta.Count);
+        end;
+      end;
+    if (Delta.Count = 0) and not RebuildGrid and not FLimitsChanged then begin
+      FHistory.Sample(FSearchRows);
+      CheckStatus;
+      DetailsUpdated;
+      exit(True);
     end;
   end;
-{
-  for i:=1 to 1000 do begin
-    t:=TJSONObject.Create;
-    t.Integers['id']:=i + 10000;
-    t.Strings['name']:=Format('ZName %d', [i]);
-    t.Integers['status']:=TR_STATUS_STOPPED;
-    t.Arrays['trackerStats']:=TJSONArray.Create;
-    t.Floats['sizeWhenDone']:=0;
-    t.Floats['leftUntilDone']:=0;
-    t.Integers['rateDownload']:=0;
-    t.Integers['rateUpload']:=0;
-    list.Add(t);
-  end;
-}
-  Paths:=TStringList.Create;
-  Labels:=TStringList.Create;
-  try
-  Paths.Sorted:=True;
-  Labels.Sorted:=True;
-  Labels.CaseSensitive:=True;
-  OldId:=RpcObj.CurTorrentId;
   IsActive:=gTorrents.Enabled;
   gTorrents.Enabled:=True;
   lvFilter.Enabled:=True;
-  gTorrents.Color:=clWindow;
-  lvFilter.Color:=clWindow;
+  // TCustomDrawGrid.SetColor invalidates the whole control even on a no-op.
+  if gTorrents.Color <> ListColor(gTorrents) then gTorrents.Color:=ListColor(gTorrents);
+  if lvFilter.Color <> ListColor(lvFilter) then lvFilter.Color:=ListColor(lvFilter);
   edSearch.Enabled:=True;
-  edSearch.Color:=clWindow;
-  if not IsActive then
+  if edSearch.Color <> ListColor(nil) then edSearch.Color:=ListColor(nil);
+  if not IsActive then begin
     ActiveControl:=gTorrents;
-
-  for i:=0 to FTrackers.Count - 1 do
-    FTrackers.Objects[i]:=nil;
+    // Keep the save shortcut available before the View menu is first opened.
+    PopulateSmartMenus(nil);
+  end;
 
   // Check fields' existence
   SetLength(FieldExists, FTorrents.ColCnt);
@@ -5852,40 +6128,30 @@ begin
     FIeldExists[idxLabels]:=t.IndexOfName('labels') >= 0;
   end;
 
-  UpSpeed:=0;
-  DownSpeed:=0;
-  DownCnt:=0;
-  SeedCnt:=0;
+  if FullModel then begin
+    UpSpeed:=0;
+    DownSpeed:=0;
+    DownCnt:=0;
+    SeedCnt:=0;
+  end
+  else begin
+    UpSpeed:=FLastUpSpeed;
+    DownSpeed:=FLastDownSpeed;
+    DownCnt:=FLastDownCount;
+    SeedCnt:=FLastSeedCount;
+  end;
   CompletedCnt:=0;
   ActiveCnt:=0;
   StoppedCnt:=0;
   ErrorCnt:=0;
   WaitingCnt:=0;
 
-  FilterIdx:=lvFilter.Row;
-  if VarIsNull(lvFilter.Items[0, FilterIdx]) then
-    Dec(FilterIdx);
-  if FilterIdx >= StatusFiltersCount then
-    if not VarIsNull(lvFilter.Items[-1, FilterIdx]) then begin
-      ft := Integer(lvFilter.Items[-2, FilterIdx]);
-      if ft = 1 then
-        PathFilter:=UTF8Encode(widestring(lvFilter.Items[-1, FilterIdx]))
-      else
-        LabelFilter:=UTF8Encode(widestring(lvFilter.Items[-1, FilterIdx]));
-      FilterIdx:=fltAll;
-    end
-    else begin
-      TrackerFilter:=UTF8Encode(widestring(lvFilter.Items[0, FilterIdx]));
-      FilterIdx:=fltAll;
-      i:=RPos('(', TrackerFilter);
-      if i > 0 then
-        TrackerFilter:=Trim(Copy(TrackerFilter, 1, i - 1));
-    end;
-
-  for i:=0 to FTorrents.Count - 1 do
-    FTorrents[idxTag, i]:=0;
+  if FullModel then
+    for i:=0 to FTorrents.Count - 1 do
+      FTorrents[idxTag, i]:=0;
 
   for i:=0 to list.Count - 1 do begin
+    if not FullModel and not Delta.Dirty[i] then continue;
     StateImg:=-1;
 
     t:=list[i] as TJSONObject;
@@ -5896,62 +6162,98 @@ begin
       Inc(RowsAdded);
     end;
 
-    FTorrents[idxTorrentId, row]:=t.Integers['id'];
+    if not FullModel and ExistingRow and (i < Length(Delta.SeedingOnly)) and
+       Delta.SeedingOnly[i] then begin
+      FTorrents[idxSeedingTime, row]:=t.Integers['secondsSeeding'];
+      continue;
+    end;
 
-    if FieldExists[idxName] then
-      FTorrents[idxName, row]:=t.Strings['name'];
+    if not FullModel then begin
+      Dec(DownSpeed, Integer(FTorrents[idxDownSpeed, row]));
+      Dec(UpSpeed, Integer(FTorrents[idxUpSpeed, row]));
+      if FTorrents[idxStatus, row] = TR_STATUS_DOWNLOAD then Dec(DownCnt);
+      if FTorrents[idxStatus, row] = TR_STATUS_SEED then Dec(SeedCnt);
+    end;
+    // A stopped torrent can become "finished" solely from leftUntilDone.
+    // Only active transfers can bypass status, tracker and group processing.
+    TransferOnly:=not FullModel and (Length(Delta.TransferOnly) > i) and
+      Delta.TransferOnly[i] and ((FTorrents[idxStatus, row] = TR_STATUS_DOWNLOAD) or
+      (FTorrents[idxStatus, row] = TR_STATUS_SEED));
+    if not RebuildGrid then WasActive:=IsTransferring(row);
+    if TransferOnly then
+      StateImg:=FTorrents[idxStateImg, row]
+    else begin
+      if not RebuildGrid then begin
+        OldStatus:=FTorrents[idxStatus, row];
+        OldImage:=FTorrents[idxStateImg, row];
+        OldTracker:=FTorrents[idxTracker, row];
+        OldPath:=FTorrents[idxPath, row];
+        OldLabels:=FTorrents[idxLabels, row];
+        OldName:=FTorrents[idxName, row];
+      end;
+      FTorrents[idxTorrentId, row]:=id;
 
-    j:=t.Integers['status'];
-    if ExistingRow and (j = TR_STATUS_SEED) and (FTorrents[idxStatus, row] = TR_STATUS_DOWNLOAD) then
-      DownloadFinished(UTF8Encode(widestring(FTorrents[idxName, row])));
-    FTorrents[idxStatus, row]:=j;
-    if j = TR_STATUS_CHECK_WAIT  then StateImg:=imgDownQueue else
-    if j = TR_STATUS_CHECK  then StateImg:=imgDownQueue else
-    if j = TR_STATUS_DOWNLOAD_WAIT  then StateImg:=imgDownQueue else
-    if j = TR_STATUS_DOWNLOAD  then StateImg:=imgDown else
-    if j = TR_STATUS_SEED_WAIT  then StateImg:=imgSeedQueue else
-    if j = TR_STATUS_SEED  then StateImg:=imgSeed else
-    if j = TR_STATUS_STOPPED  then StateImg:=imgDone;
+      if FieldExists[idxName] then
+        FTorrents[idxName, row]:=t.Strings['name'];
 
-    if GetTorrentError(t, j) <> '' then
-      if t.Strings['errorString'] <> '' then
-        StateImg:=imgError
-      else
-        if StateImg in [imgDown,imgSeed] then
-          Inc(StateImg, 2);
+      CacheSearchRow(FSearchRows[i], UTF8Encode(WideString(FTorrents[idxName, row])), t);
+      FTorrents[idxHealth, row]:=UTF8Decode(TrackerHealth(FSearchRows[i]));
+      if FHaveSnapshot and not ExistingRow then
+        FHistory.AddEvent(shAdded, UTF8Encode(WideString(FTorrents[idxName, row])));
+      j:=t.Integers['status'];
+      if ExistingRow and (j = TR_STATUS_SEED) and (FTorrents[idxStatus, row] = TR_STATUS_DOWNLOAD) then begin
+        FHistory.AddEvent(shComplete, UTF8Encode(WideString(FTorrents[idxName, row])));
+        DownloadFinished(UTF8Encode(widestring(FTorrents[idxName, row])));
+      end;
+      FTorrents[idxStatus, row]:=j;
+      if j = TR_STATUS_CHECK_WAIT  then StateImg:=imgDownQueue else
+      if j = TR_STATUS_CHECK  then StateImg:=imgDownQueue else
+      if j = TR_STATUS_DOWNLOAD_WAIT  then StateImg:=imgDownQueue else
+      if j = TR_STATUS_DOWNLOAD  then StateImg:=imgDown else
+      if j = TR_STATUS_SEED_WAIT  then StateImg:=imgSeedQueue else
+      if j = TR_STATUS_SEED  then StateImg:=imgSeed else
+      if j = TR_STATUS_STOPPED  then StateImg:=imgDone;
 
-    if j <> TR_STATUS_STOPPED then begin
-      s:=GetTorrentError(t, j);
-      if s <> '' then
+      if GetTorrentError(t, j) <> '' then
         if t.Strings['errorString'] <> '' then
           StateImg:=imgError
         else
           if StateImg in [imgDown,imgSeed] then
             Inc(StateImg, 2);
 
-      if RpcObj.RPCVersion >= 7 then begin
-        s:='';
-        if t.Arrays['trackerStats'].Count > 0 then
-          with t.Arrays['trackerStats'].Objects[0] do begin
-            if integer(Integers['announceState']) in [2, 3] then
-              s:=sTrackerUpdating
-            else
-              if Booleans['hasAnnounced'] then
-                if Booleans['lastAnnounceSucceeded'] then
-                  s:=sTrackerWorking
-                else
-                  s:=TranslateString(UTF8Encode(Strings['lastAnnounceResult']), True);
+      if j <> TR_STATUS_STOPPED then begin
+        if RpcObj.RPCVersion >= 7 then begin
+          s:='';
+          if t.Arrays['trackerStats'].Count > 0 then
+            with t.Arrays['trackerStats'].Objects[0] do begin
+              if integer(Integers['announceState']) in [2, 3] then
+                s:=sTrackerUpdating
+              else
+                if Booleans['hasAnnounced'] then
+                  if Booleans['lastAnnounceSucceeded'] then
+                    s:=sTrackerWorking
+                  else
+                    s:=TranslateString(UTF8Encode(Strings['lastAnnounceResult']), True);
 
-            if s = 'Success' then
-              s:=sTrackerWorking;
-          end;
+              if s = 'Success' then
+                s:=sTrackerWorking;
+            end;
+        end
+        else
+          s:=t.Strings['announceResponse'];
       end
       else
-        s:=t.Strings['announceResponse'];
-    end
-    else
-      s:='';
-    FTorrents[idxTrackerStatus, row]:=UTF8Decode(s);
+        s:='';
+      FTorrents[idxTrackerStatus, row]:=UTF8Decode(s);
+      HasIssue:=(StateImg in [imgDownError, imgSeedError, imgError]) or TrackerIssue(FSearchRows[i]);
+      if ExistingRow and FHaveSnapshot and (FTorrents[idxHadIssue, row] <> HasIssue) then begin
+        if not HasIssue then s:=shRecovered
+        else if StateImg = imgError then s:=shTrouble
+        else s:=shTrackerIssue;
+        FHistory.AddEvent(s, UTF8Encode(WideString(FTorrents[idxName, row])));
+      end;
+      FTorrents[idxHadIssue, row]:=HasIssue;
+    end;
 
     if FTorrents[idxStatus, row] = TR_STATUS_CHECK then
       f:=t.Floats['recheckProgress']*100.0
@@ -5969,6 +6271,15 @@ begin
       f:=0;
     FTorrents[idxDone, row]:=Int(f*10.0)/10.0;
     FTorrents[idxStateImg, row]:=StateImg;
+    if FullModel then FSpeedSamplesLeft[i]:=0;
+    if FCalcAvg and ((t.Integers['rateDownload'] <> 0) or (t.Integers['rateUpload'] <> 0) or
+      (ExistingRow and IsTransferring(row))) and (not ExistingRow or
+      (FTorrents[idxDownSpeed, row] <> t.Integers['rateDownload']) or
+      (FTorrents[idxUpSpeed, row] <> t.Integers['rateUpload'])) then
+      FSpeedSamplesLeft[i]:=SpeedHistorySize;
+    FSearchRows[i].ID:=id;
+    FSearchRows[i].Down:=t.Integers['rateDownload'];
+    FSearchRows[i].Up:=t.Integers['rateUpload'];
     GetTorrentValue(idxDownSpeed, 'rateDownload', vtInteger);
     j:=StoreSpeed(FTorrents.ItemPtrs[idxDownSpeedHistory, row]^, FTorrents[idxDownSpeed, row]);
     if FCalcAvg and (StateImg in [imgDown, imgDownError]) then
@@ -5978,8 +6289,10 @@ begin
     if FCalcAvg and (StateImg in [imgSeed, imgSeedError]) then
       FTorrents[idxUpSpeed, row]:=j;
 
-    GetTorrentValue(idxSize, 'totalSize', vtExtended);
-    GetTorrentValue(idxSizeToDowload, 'sizeWhenDone', vtExtended);
+    if not TransferOnly then begin
+      GetTorrentValue(idxSize, 'totalSize', vtExtended);
+      GetTorrentValue(idxSizeToDowload, 'sizeWhenDone', vtExtended);
+    end;
     GetTorrentValue(idxSeeds, 'peersSendingToUs', vtInteger);
     GetTorrentValue(idxPeers, 'peersGettingFromUs', vtInteger);
     GetTorrentValue(idxETA, 'eta', vtInteger);
@@ -5995,29 +6308,7 @@ begin
     GetTorrentValue(idxDownloaded, 'downloadedEver', vtExtended);
     GetTorrentValue(idxUploaded, 'uploadedEver', vtExtended);
     GetTorrentValue(idxSizeLeft, 'leftUntilDone', vtExtended);
-    GetTorrentValue(idxAddedOn, 'addedDate', vtExtended);
-    GetTorrentValue(idxCompletedOn, 'doneDate', vtExtended);
     GetTorrentValue(idxLastActive, 'activityDate', vtExtended);
-
-    if RpcObj.RPCVersion >= 7 then begin
-      if t.Arrays['trackerStats'].Count > 0 then
-        with t.Arrays['trackerStats'].Objects[0] do begin
-          FTorrents[idxSeedsTotal, row]:=Integers['seederCount'];
-          FTorrents[idxLeechersTotal, row]:=Integers['leecherCount'];
-        end
-      else begin
-        FTorrents[idxSeedsTotal, row]:=-1;
-        FTorrents[idxLeechersTotal, row]:=-1;
-      end;
-      if t.Floats['metadataPercentComplete'] <> 1.0 then begin
-        FTorrents[idxSize, row]:=-1;
-        FTorrents[idxSizeToDowload, row]:=-1;
-      end;
-    end
-    else begin
-      GetTorrentValue(idxSeedsTotal, 'seeders', vtInteger);
-      GetTorrentValue(idxLeechersTotal, 'leechers', vtInteger);
-    end;
     if FieldExists[idxRatio] then begin
       f:=t.Floats['uploadRatio'];
       if f = -2 then
@@ -6031,311 +6322,295 @@ begin
     else
       FTorrents[idxSeedingTime, row]:=NULL;
 
-    if RpcObj.RPCVersion >= 7 then begin
-      if t.Arrays['trackerStats'].Count > 0 then
-        s:=t.Arrays['trackerStats'].Objects[0].Strings['announce']
-      else
-        s:=sNoTracker;
-    end
-    else
-      if FieldExists[idxTracker] then
-        s:=UTF8Encode(t.Arrays['trackers'].Objects[0].Strings['announce'])
+    if not TransferOnly then begin
+      GetTorrentValue(idxAddedOn, 'addedDate', vtExtended);
+      GetTorrentValue(idxCompletedOn, 'doneDate', vtExtended);
+
+      if RpcObj.RPCVersion >= 7 then begin
+        if t.Arrays['trackerStats'].Count > 0 then
+          with t.Arrays['trackerStats'].Objects[0] do begin
+            FTorrents[idxSeedsTotal, row]:=Integers['seederCount'];
+            FTorrents[idxLeechersTotal, row]:=Integers['leecherCount'];
+          end
+        else begin
+          FTorrents[idxSeedsTotal, row]:=-1;
+          FTorrents[idxLeechersTotal, row]:=-1;
+        end;
+        if t.Floats['metadataPercentComplete'] <> 1.0 then begin
+          FTorrents[idxSize, row]:=-1;
+          FTorrents[idxSizeToDowload, row]:=-1;
+        end;
+      end
       else begin
-        s:='';
-        if VarIsEmpty(FTorrents[idxTracker, row]) then
-          RpcObj.RequestFullInfo:=True;
+        GetTorrentValue(idxSeedsTotal, 'seeders', vtInteger);
+        GetTorrentValue(idxLeechersTotal, 'leechers', vtInteger);
       end;
-
-    if s <> '' then begin
-      j:=Pos('://', s);
-      if j > 0 then
-        s:=Copy(s, j + 3, MaxInt);
-      j:=Pos('/', s);
-      if j > 0 then
-        s:=Copy(s, 1, j - 1);
-      j:=Pos('.', s);
-      if j > 0 then begin
-        ss:=Copy(s, 1, j - 1);
-        if AnsiCompareText(ss, 'bt') = 0 then
-          System.Delete(s, 1, 3)
+      if RpcObj.RPCVersion >= 7 then begin
+        if t.Arrays['trackerStats'].Count > 0 then
+          s:=t.Arrays['trackerStats'].Objects[0].Strings['announce']
         else
-          if (Length(ss) = 3) and (AnsiCompareText(Copy(ss, 1, 2), 'bt') = 0) and (ss[3] in ['1'..'9']) then
-            System.Delete(s, 1, 4);
-      end;
-      j:=Pos(':', s);
-      if j > 0 then
-        System.Delete(s, j, MaxInt);
-      FTorrents[idxTracker, row]:=UTF8Decode(s);
-    end;
-
-    if FieldExists[idxPath] then
-      FTorrents[idxPath, row]:=UTF8Decode(ExcludeTrailingPathDelimiter(UTF8Encode(t.Strings['downloadDir'])))
-    else
-      if VarIsEmpty(FTorrents[idxPath, row]) then
-        RpcObj.RequestFullInfo:=True;
-
-    if not VarIsEmpty(FTorrents[idxPath, row]) then begin
-      s:=UTF8Encode(widestring(FTorrents[idxPath, row]));
-      j:=Paths.IndexOf(s);
-      if j < 0 then
-        Paths.AddObject(s, TObject(1))
+          s:=sNoTracker;
+      end
       else
-        Paths.Objects[j]:=TObject(PtrInt(Paths.Objects[j]) + 1);
-    end;
+        if FieldExists[idxTracker] then
+          s:=UTF8Encode(t.Arrays['trackers'].Objects[0].Strings['announce'])
+        else begin
+          s:='';
+          if VarIsEmpty(FTorrents[idxTracker, row]) then
+            RpcObj.RequestFullInfo;
+        end;
 
-    if FieldExists[idxPriority] then
-      FTorrents[idxPriority, row]:=t.Integers['bandwidthPriority'];
-
-    if FieldExists[idxQueuePos] then begin
-      j:=t.Integers['queuePosition'];
-      if FTorrents[idxStatus, row] = TR_STATUS_FINISHED then
-        Inc(j, FinishedQueue);
-      FTorrents[idxQueuePos, row]:=j;
-    end;
-
-    if FieldExists[idxPrivate] then
-      FTorrents[idxPrivate, row]:=t.Integers['isPrivate']; { boolean in json, but must be integer in varlist }
-
-    if FieldExists[idxLabels] then begin
-      a := t.Arrays['labels'];
-      s := '';
-      for j:=0 to a.Count-1 do begin
-        ss := UTF8Encode(widestring(a.Strings[j]));
-        if j > 0 then s := s + ', ';
-        s := s + ss;
-        p := Labels.IndexOf(ss);
-        if p < 0 then
-          Labels.AddObject(ss, TObject(1))
-        else
-          Labels.Objects[p]:=TObject(PtrInt(Labels.Objects[p]) + 1);
+      if s <> '' then begin
+        j:=Pos('://', s);
+        if j > 0 then
+          s:=Copy(s, j + 3, MaxInt);
+        j:=Pos('/', s);
+        if j > 0 then
+          s:=Copy(s, 1, j - 1);
+        j:=Pos('.', s);
+        if j > 0 then begin
+          ss:=Copy(s, 1, j - 1);
+          if AnsiCompareText(ss, 'bt') = 0 then
+            System.Delete(s, 1, 3)
+          else
+            if (Length(ss) = 3) and (AnsiCompareText(Copy(ss, 1, 2), 'bt') = 0) and (ss[3] in ['1'..'9']) then
+              System.Delete(s, 1, 4);
+        end;
+        j:=Pos(':', s);
+        if j > 0 then
+          System.Delete(s, j, MaxInt);
+        FTorrents[idxTracker, row]:=UTF8Decode(s);
       end;
-      FTorrents[idxLabels, row] := s;
+
+      if FieldExists[idxPath] then
+        FTorrents[idxPath, row]:=UTF8Decode(ExcludeTrailingPathDelimiter(UTF8Encode(t.Strings['downloadDir'])))
+      else
+        if VarIsEmpty(FTorrents[idxPath, row]) then
+          RpcObj.RequestFullInfo;
+
+      if FieldExists[idxPriority] then
+        FTorrents[idxPriority, row]:=t.Integers['bandwidthPriority'];
+
+      if FieldExists[idxQueuePos] then begin
+        j:=t.Integers['queuePosition'];
+        if FTorrents[idxStatus, row] = TR_STATUS_FINISHED then
+          Inc(j, FinishedQueue);
+        FTorrents[idxQueuePos, row]:=j;
+      end;
+
+      if FieldExists[idxPrivate] then
+        FTorrents[idxPrivate, row]:=t.Integers['isPrivate']; { boolean in json, but must be integer in varlist }
+
+      if FieldExists[idxLabels] then begin
+        a := t.Arrays['labels'];
+        s := '';
+        for j:=0 to a.Count-1 do begin
+          ss := UTF8Encode(widestring(a.Strings[j]));
+          if j > 0 then s := s + ', ';
+          s := s + ss;
+        end;
+        FTorrents[idxLabels, row]:=s;
+      end
+      else
+        FTorrents[idxLabels, row]:='';
+
     end;
-
-    DownSpeed:=DownSpeed + FTorrents[idxDownSpeed, row];
-    UpSpeed:=UpSpeed + FTorrents[idxUpSpeed, row];
-
-    FTorrents[idxTag, row]:=1;
+    Inc(DownSpeed, Integer(FTorrents[idxDownSpeed, row]));
+    Inc(UpSpeed, Integer(FTorrents[idxUpSpeed, row]));
+    if FTorrents[idxStatus, row] = TR_STATUS_DOWNLOAD then Inc(DownCnt);
+    if FTorrents[idxStatus, row] = TR_STATUS_SEED then Inc(SeedCnt);
+    FTorrents[idxTag, row]:=i + 1;
+    if not RebuildGrid then
+      RebuildGrid:=(WasActive <> IsTransferring(row)) or
+        (SmartDynamic and (SmartMatches(row) <> FQueryMatches[row])) or
+        (not TransferOnly and (CellChanged(OldStatus, FTorrents[idxStatus, row]) or
+        CellChanged(OldImage, FTorrents[idxStateImg, row]) or
+        CellChanged(OldTracker, FTorrents[idxTracker, row]) or
+        CellChanged(OldPath, FTorrents[idxPath, row]) or
+        CellChanged(OldLabels, FTorrents[idxLabels, row]) or
+        ((edSearch.Text <> '') and CellChanged(OldName, FTorrents[idxName, row]))));
   end;
 
-  i:=0;
-  while i < FTorrents.Count do
-    if FTorrents[idxTag, i] = 0 then
-      begin
+  if FullModel then
+    for i:=FTorrents.Count - 1 downto 0 do
+      if FTorrents[idxTag, i] = 0 then begin
+        if FHaveSnapshot then FHistory.AddEvent(shRemoved, UTF8Encode(WideString(FTorrents[idxName, i])));
         FTorrents.Delete(i);
         Inc(RowsRemoved);
-      end
-    else
-      Inc(i);
-
-  GridStarted:=TimingStart;
-  gTorrents.Items.BeginUpdate;
-  try
-    for i:=0 to gTorrents.Items.Count - 1 do
-      gTorrents.Items[idxTag, i]:=0;
-
-    gTorrents.Items.Sort(idxTorrentId);
-
-    for i:=0 to FTorrents.Count - 1 do begin
-      IsActive:=(FTorrents[idxDownSpeed, i] <> 0) or (FTorrents[idxUpSpeed, i] <> 0);
-      if IsActive then
-        Inc(ActiveCnt);
-
-      j:=FTorrents[idxStatus, i];
-      if j = TR_STATUS_DOWNLOAD then
-        Inc(DownCnt)
-      else
-      if j = TR_STATUS_SEED then begin
-        Inc(SeedCnt);
-        Inc(CompletedCnt);
-      end
-      else
-      if j = TR_STATUS_FINISHED then
-        Inc(CompletedCnt);
-
-      if (j = TR_STATUS_CHECK) or (j = TR_STATUS_CHECK_WAIT) or (j = TR_STATUS_DOWNLOAD_WAIT) then
-        inc(WaitingCnt);
-
-      StateImg:=FTorrents[idxStateImg, i];
-      if StateImg in [imgStopped, imgDone] then
-        Inc(StoppedCnt)
-      else
-        if StateImg in [imgDownError, imgSeedError, imgError] then
-          Inc(ErrorCnt);
-
-      if not VarIsEmpty(FTorrents[idxTracker, i]) then begin
-        s:=UTF8Encode(widestring(FTorrents[idxTracker, i]));
-        j:=FTrackers.IndexOf(s);
-        if j < 0 then
-          j:=FTrackers.Add(s);
-        FTrackers.Objects[j]:=TObject(ptruint(FTrackers.Objects[j]) + 1);
-        if (TrackerFilter <> '') and (TrackerFilter <> s) then
-          continue;
       end;
 
-      if (PathFilter <> '') and not VarIsEmpty(FTorrents[idxPath, i]) and (UTF8Decode(PathFilter) <> FTorrents[idxPath, i]) then
-        continue;
+  FLastUpSpeed:=UpSpeed;
+  FLastDownSpeed:=DownSpeed;
+  FLastDownCount:=DownCnt;
+  FLastSeedCount:=SeedCnt;
+  if not RebuildGrid then begin
+    GridStarted:=TimingStart;
+    PatchGrid;
+    TimingLog(Format('Incremental refresh: %d rows, model %d ms, grid %d ms',
+      [Delta.Count, GridStarted - ModelStarted, TimingElapsed(GridStarted)]));
+  end
+  else begin
+    Selection:=TTorrentFilter.Create;
+    Restored:=TTorrentFilter.Create;
+    Paths:=TStringList.Create;
+    Labels:=TStringList.Create;
+    try
+      Paths.Sorted:=True;
+      Paths.CaseSensitive:=True;
+      Labels.Sorted:=True;
+      Labels.CaseSensitive:=True;
+      CaptureFilters(Selection);
+      ApplySmartFilters(Selection);
+      Focus:=KeyAt(fltAll);
+      if (lvFilter.Row >= 0) and not VarIsNull(lvFilter.Items[0, lvFilter.Row]) then
+        Focus:=KeyAt(lvFilter.Row);
+      for i:=0 to FTrackers.Count - 1 do
+        FTrackers.Objects[i]:=nil;
+      GridStarted:=TimingStart;
+      for i:=0 to FTorrents.Count - 1 do begin
+        IsActive:=(FTorrents[idxDownSpeed, i] <> 0) or (FTorrents[idxUpSpeed, i] <> 0);
+        if IsActive then
+          Inc(ActiveCnt);
 
-      if (LabelFilter <> '') and not VarIsEmpty(FTorrents[idxLabels, i]) then begin
-        if not AnsiContainsStr(String(FTorrents[idxLabels, i]), LabelFilter) then
-          continue;
-      end;
+        j:=FTorrents[idxStatus, i];
+        if (j = TR_STATUS_SEED) or (j = TR_STATUS_FINISHED) then
+          Inc(CompletedCnt);
 
-      case FilterIdx of
-        fltActive:
-          if not IsActive then
-            continue;
-        fltInactive:
-          if (IsActive=true) or ((StateImg in [imgStopped, imgDone])=true) then // PETROV
-            continue;
-        fltDown:
-          if FTorrents[idxStatus, i] <> TR_STATUS_DOWNLOAD then
-            continue;
-        fltDone:
-          if (StateImg <> imgDone) and (FTorrents[idxStatus, i] <> TR_STATUS_SEED) then
-            continue;
-        fltStopped:
-          if not (StateImg in [imgStopped, imgDone]) then
-            continue;
-        fltError:
-          if not (StateImg in [imgDownError, imgSeedError, imgError]) then
-            continue;
-        fltWaiting:
-            if (FTorrents[idxStatus, i] <> TR_STATUS_CHECK) and (FTorrents[idxStatus, i] <> TR_STATUS_CHECK_WAIT) and (FTorrents[idxStatus, i] <> TR_STATUS_DOWNLOAD_WAIT)then
-              continue;
-      end;
+        if (j = TR_STATUS_CHECK) or (j = TR_STATUS_CHECK_WAIT) or (j = TR_STATUS_DOWNLOAD_WAIT) or (j = TR_STATUS_SEED_WAIT) then
+          inc(WaitingCnt);
 
-      if edSearch.Text <> '' then
-        if UTF8Pos(UTF8UpperCase(edSearch.Text), UTF8UpperCase(UTF8Encode(widestring(FTorrents[idxName, i])))) = 0 then
-          continue;
-
-      if not gTorrents.Items.Find(idxTorrentId, FTorrents[idxTorrentId, i], row) then
-        gTorrents.Items.InsertRow(row);
-      for j:=-TorrentsExtraColumns to FTorrents.ColCnt - 1 do
-        if (j <> idxDownSpeedHistory) and (j <> idxUpSpeedHistory) then
-          gTorrents.Items[j, row]:=FTorrents[j, i];
-      gTorrents.Items[idxTag, row]:=1;
-    end;
-
-    i:=0;
-    while i < gTorrents.Items.Count do
-      if gTorrents.Items[idxTag, i] = 0 then
-        gTorrents.Items.Delete(i)
-      else
-        Inc(i);
-
-    SortStarted:=TimingStart;
-    gTorrents.Sort;
-    TimingLog(Format('Torrent grid sort: %d ms', [TimingElapsed(SortStarted)]));
-    if gTorrents.Items.Count > 0 then begin
-      if OldId <> 0 then begin
-        i:=gTorrents.Items.IndexOf(idxTorrentId, OldId);
-        if i >= 0 then
-          gTorrents.Row:=i
+        StateImg:=FTorrents[idxStateImg, i];
+        if StateImg in [imgStopped, imgDone] then
+          Inc(StoppedCnt)
         else
-          if FFilterChanged then
-            OldId:=0;
-      end;
-      if OldId = 0 then
-        gTorrents.Row:=0;
-    end;
-    FFilterChanged:=False;
-  finally
-    gTorrents.Items.EndUpdate;
-  end;
-  gTorrentsClick(nil);
+          if StateImg in [imgDownError, imgSeedError, imgError] then
+            Inc(ErrorCnt);
 
-  GroupingStarted:=TimingStart;
-  crow:=-1;
-  lvFilter.Items.BeginUpdate;
-  try
-    lvFilter.Items[0, 0]:=UTF8Decode(Format('%s (%d)', [SAll, list.Count]));
-    lvFilter.Items[0, 1]:=UTF8Decode(Format('%s (%d)', [SDownloading, DownCnt]));
-    lvFilter.Items[0, 2]:=UTF8Decode(Format('%s (%d)', [SCompleted, CompletedCnt]));
-    lvFilter.Items[0, 3]:=UTF8Decode(Format('%s (%d)', [SActive, ActiveCnt]));
-    lvFilter.Items[0, 4]:=UTF8Decode(Format('%s (%d)', [SInactive, FTorrents.Count - ActiveCnt - StoppedCnt]));
-    lvFilter.Items[0, 5]:=UTF8Decode(Format('%s (%d)', [sStopped, StoppedCnt]));
-    lvFilter.Items[0, 6]:=UTF8Decode(Format('%s (%d)', [sErrorState, ErrorCnt]));
-    lvFilter.Items[0, 7]:=UTF8Decode(Format('%s (%d)', [sWaiting, WaitingCnt]));
-
-    j:=StatusFiltersCount;
-
-    if acFolderGrouping.Checked then begin
-      lvFilter.Items[0, j]:=NULL;
-      Inc(j);
-
-      for i:=0 to Paths.Count - 1 do begin
-        s:=ExtractFileName(Paths[i]);
-        for row:=StatusFiltersCount + 1 to j - 1 do
-          if ExtractFileName(UTF8Encode(widestring(lvFilter.Items[-1, row]))) = s then begin
-            s:=Paths[i];
-            lvFilter.Items[0, row]:=UTF8Decode(Format('%s (%d)', [UTF8Encode(widestring(lvFilter.Items[-1, row])), ptruint(Paths.Objects[row - StatusFiltersCount - 1])]));
+        if not VarIsEmpty(FTorrents[idxPath, i]) then begin
+          s:=UTF8Encode(widestring(FTorrents[idxPath, i]));
+          j:=Paths.IndexOf(s);
+          if j < 0 then Paths.AddObject(s, TObject(1))
+          else Paths.Objects[j]:=TObject(PtrInt(Paths.Objects[j]) + 1);
+        end;
+        if FieldExists[idxLabels] then begin
+          a:=list.Objects[Integer(FTorrents[idxTag, i]) - 1].Arrays['labels'];
+          for j:=0 to a.Count - 1 do begin
+            ss:=UTF8Encode(widestring(a.Strings[j]));
+            p:=Labels.IndexOf(ss);
+            if p < 0 then Labels.AddObject(ss, TObject(1))
+            else Labels.Objects[p]:=TObject(PtrInt(Labels.Objects[p]) + 1);
           end;
-        lvFilter.Items[ 0, j]:=UTF8Decode(Format('%s (%d)', [s, ptruint(Paths.Objects[i])]));
-        lvFilter.Items[-1, j]:=UTF8Decode(Paths[i]);
-        lvFilter.Items[-2, j]:=1;
-        if Paths[i] = PathFilter then
-          crow:=j;
-        Inc(j);
+        end;
+
+        if not VarIsEmpty(FTorrents[idxTracker, i]) then begin
+          s:=UTF8Encode(widestring(FTorrents[idxTracker, i]));
+          j:=FTrackers.IndexOf(s);
+          if j < 0 then
+            j:=FTrackers.Add(s);
+          FTrackers.Objects[j]:=TObject(ptruint(FTrackers.Objects[j]) + 1);
+        end;
       end;
+
+      GroupingStarted:=TimingStart;
+      FRestoringFilters:=True;
+      lvFilter.Items.BeginUpdate;
+      try
+        lvFilter.Items[0, 0]:=UTF8Decode(Format('%s (%d)', [SAll, list.Count]));
+        lvFilter.Items[0, 1]:=UTF8Decode(Format('%s (%d)', [SDownloading, DownCnt]));
+        lvFilter.Items[0, 2]:=UTF8Decode(Format('%s (%d)', [SCompleted, CompletedCnt]));
+        lvFilter.Items[0, 3]:=UTF8Decode(Format('%s (%d)', [SActive, ActiveCnt]));
+        lvFilter.Items[0, 4]:=UTF8Decode(Format('%s (%d)', [SInactive, FTorrents.Count - ActiveCnt - StoppedCnt]));
+        lvFilter.Items[0, 5]:=UTF8Decode(Format('%s (%d)', [sStopped, StoppedCnt]));
+        lvFilter.Items[0, 6]:=UTF8Decode(Format('%s (%d)', [sErrorState, ErrorCnt]));
+        lvFilter.Items[0, 7]:=UTF8Decode(Format('%s (%d)', [sWaiting, WaitingCnt]));
+
+        j:=StatusFiltersCount;
+
+        if acFolderGrouping.Checked then begin
+          lvFilter.Items[0, j]:=NULL;
+          Inc(j);
+
+          for i:=0 to Paths.Count - 1 do begin
+            s:=ExtractFileName(Paths[i]);
+            for row:=StatusFiltersCount + 1 to j - 1 do
+              if ExtractFileName(UTF8Encode(widestring(lvFilter.Items[-1, row]))) = s then begin
+                s:=Paths[i];
+                lvFilter.Items[0, row]:=UTF8Decode(Format('%s (%d)', [UTF8Encode(widestring(lvFilter.Items[-1, row])), ptruint(Paths.Objects[row - StatusFiltersCount - 1])]));
+              end;
+            lvFilter.Items[ 0, j]:=UTF8Decode(Format('%s (%d)', [s, ptruint(Paths.Objects[i])]));
+            lvFilter.Items[-1, j]:=UTF8Decode(Paths[i]);
+            lvFilter.Items[-2, j]:=1;
+            Inc(j);
+          end;
+        end;
+
+        if acLabelGrouping.Checked then begin
+          lvFilter.Items[0, j]:=NULL;
+          Inc(j);
+
+          for i:=0 to Labels.Count - 1 do begin
+            lvFilter.Items[0, j]:=UTF8Decode(Format('%s (%d)', [Labels[i], ptruint(Labels.Objects[i])]));
+            lvFilter.Items[-1, j]:=UTF8Decode(Labels[i]);
+            lvFilter.Items[-2, j]:=2;
+            Inc(j);
+          end;
+
+        end;
+
+        row:=j;
+
+        if acTrackerGrouping.Checked then begin
+          if not VarIsNull(lvFilter.Items[0, row - 1]) then begin
+            lvFilter.Items[0, row]:=NULL;
+            Inc(row);
+          end;
+
+          i:=0;
+          while i < FTrackers.Count do begin
+            j:=ptruint(FTrackers.Objects[i]);
+            if j > 0 then begin
+              lvFilter.Items[ 0, row]:=UTF8Decode(Format('%s (%d)', [FTrackers[i], j]));
+              lvFilter.Items[-1, row]:=UTF8Decode(FTrackers[i]);
+              lvFilter.Items[-2, row]:=3;
+              Inc(i);
+              Inc(row);
+            end
+            else
+              FTrackers.Delete(i);
+          end;
+        end;
+
+        lvFilter.Items.RowCnt:=row;
+      finally
+        lvFilter.Items.EndUpdate;
+      end;
+      RestoreFilters(Selection, Focus);
+      CaptureFilters(Restored);
+      ApplySmartFilters(Restored);
+      FRestoringFilters:=False;
+      TimingLog(Format('Torrent grouping/filtering: %d ms', [TimingElapsed(GroupingStarted)]));
+      RenderFilteredGrid(Restored, True);
+
+      TimingLog(Format('Torrent grid update: %d ms', [TimingElapsed(GridStarted)]));
+      TimingLog(Format('Torrent count: %d; Rows added: %d; Rows removed: %d',
+        [list.Count, RowsAdded, RowsRemoved]));
+    finally
+      FRestoringFilters:=False;
+      Labels.Free;
+      Paths.Free;
+      Restored.Free;
+      Selection.Free;
     end;
-
-    if acLabelGrouping.Checked then begin
-      lvFilter.Items[0, j]:=NULL;
-      Inc(j);
-
-      for i:=0 to Labels.Count - 1 do begin
-        lvFilter.Items[0, j]:=UTF8Decode(Format('%s (%d)', [Labels[i], ptruint(Labels.Objects[i])]));
-        lvFilter.Items[-1, j]:=UTF8Decode(Labels[i]);
-        lvFilter.Items[-2, j]:=2;
-        if Labels[i] = LabelFilter then
-          crow:=j;
-        Inc(j);
-      end;
-
-    end;
-
-    row:=j;
-
-    if acTrackerGrouping.Checked then begin
-      if not VarIsNull(lvFilter.Items[0, row - 1]) then begin
-        lvFilter.Items[0, row]:=NULL;
-        Inc(row);
-      end;
-
-      i:=0;
-      while i < FTrackers.Count do begin
-        j:=ptruint(FTrackers.Objects[i]);
-        if j > 0 then begin
-          lvFilter.Items[ 0, row]:=UTF8Decode(Format('%s (%d)', [FTrackers[i], j]));
-          lvFilter.Items[-1, row]:=NULL;
-          lvFilter.Items[-2, row]:=3;
-          if FTrackers[i] = TrackerFilter then
-            crow:=row;
-          Inc(i);
-          Inc(row);
-        end
-        else
-          FTrackers.Delete(i);
-      end;
-    end;
-
-    lvFilter.Items.RowCnt:=row;
-  finally
-    lvFilter.Items.EndUpdate;
   end;
-  TimingLog(Format('Torrent grouping/filtering: %d ms', [TimingElapsed(GroupingStarted)]));
-  TimingLog(Format('Torrent grid update: %d ms', [TimingElapsed(GridStarted)]));
-  TimingLog(Format('Torrent count: %d; Rows added: %d; Rows removed: %d',
-    [list.Count, RowsAdded, RowsRemoved]));
-  if crow >= 0 then
-    lvFilter.Row:=crow
-  else
-    if lvFilter.Row >= StatusFiltersCount then
-      lvFilterClick(nil);
 
+  FHistory.Sample(FSearchRows);
+  if not FHaveSnapshot then begin
+    FHistory.AddEvent(Format(shMonitoring, [FTorrents.Count]));
+    FHaveSnapshot:=True;
+  end;
   CheckStatus;
 
+  FLimitsChanged:=False;
   s := GetHumanSize(FCurDownSpeedLimit*1024,2,'');
   if s = '' then s := Format(SUnlimited,[]) else s := s + '/s';
   ss := GetHumanSize(FCurUpSpeedLimit*1024,2,'');
@@ -6349,10 +6624,7 @@ begin
   TrayIcon.Hint:=Format(sDownloadingSeeding,
         [RpcObj.InfoStatus, LineEnding, DownCnt, SeedCnt, LineEnding, StatusBar.Panels[1].Text, StatusBar.Panels[2].Text]);
 {$endif LCLcarbon}
-  finally
-    Paths.Free;
-  end;
-  FLastDynamicTorrents:=IncomingSnapshots;
+  Result:=True;
   DetailsUpdated;
 end;
 
@@ -6375,7 +6647,7 @@ begin
   lvPeers.Items.BeginUpdate;
   try
     lvPeers.Enabled:=True;
-    lvPeers.Color:=clWindow;
+    if lvPeers.Color <> ListColor(lvPeers) then lvPeers.Color:=ListColor(lvPeers);
     if FResolver = nil then begin
       opt:=[];
       if acResolveHost.Checked then
@@ -6485,13 +6757,87 @@ begin
   end;
 end;
 
+function TMainForm.ConfirmSelection(const Ids: Variant; const Question: string): Boolean;
+var
+  Dialog: TForm;
+  Prompt, Summary: TLabel;
+  Items: TMemo;
+  Buttons: TButtonPanel;
+  I, Index, Missing: Integer;
+  Total: Int64;
+  Size, NameText, Location: string;
+begin
+  Result:=False;
+  Dialog:=TForm.CreateNew(Self);
+  try
+    Dialog.Position:=poMainFormCenter;
+    Dialog.Caption:=sReviewSelection;
+    Dialog.ClientWidth:=ScaleInt(640);
+    Dialog.ClientHeight:=ScaleInt(380);
+    Dialog.BorderWidth:=ScaleInt(12);
+    Prompt:=TLabel.Create(Dialog);
+    Prompt.Parent:=Dialog;
+    Prompt.Align:=alTop;
+    Prompt.WordWrap:=True;
+    Prompt.Caption:=Question;
+    Prompt.BorderSpacing.Bottom:=ScaleInt(10);
+    Buttons:=TButtonPanel.Create(Dialog);
+    Buttons.Parent:=Dialog;
+    Buttons.Align:=alBottom;
+    Buttons.ShowButtons:=[pbOK, pbCancel];
+    Buttons.OKButton.Default:=False;
+    Buttons.CancelButton.Default:=True;
+    Summary:=TLabel.Create(Dialog);
+    Summary.Parent:=Dialog;
+    Summary.Align:=alBottom;
+    Summary.Top:=0;
+    Summary.BorderSpacing.Top:=ScaleInt(8);
+    Items:=TMemo.Create(Dialog);
+    Items.Parent:=Dialog;
+    Items.Align:=alClient;
+    Items.ReadOnly:=True;
+    Items.WordWrap:=False;
+    Items.ScrollBars:=ssBoth;
+    Total:=0;
+    Missing:=0;
+    Items.Lines.BeginUpdate;
+    try
+      for I:=VarArrayLowBound(Ids, 1) to VarArrayHighBound(Ids, 1) do begin
+        if not FTorrents.Find(idxTorrentId, Ids[I], Index) then exit;
+        NameText:=UTF8Encode(WideString(FTorrents[idxName, Index]));
+        Location:=UTF8Encode(WideString(FTorrents[idxPath, Index]));
+        if VarIsNull(FTorrents[idxSize, Index]) or (FTorrents[idxSize, Index] < 0) then begin
+          Size:=sUnknown;
+          Inc(Missing);
+        end
+        else begin
+          Inc(Total, Int64(FTorrents[idxSize, Index]));
+          Size:=GetHumanSize(FTorrents[idxSize, Index], 1);
+        end;
+        Items.Lines.Add(Size + '  ' + NameText + '  (' + Location + ')');
+      end;
+    finally
+      Items.Lines.EndUpdate;
+    end;
+    Items.SelStart:=0;
+    Summary.Caption:=Format(sSelectionTotal, [Items.Lines.Count, GetHumanSize(Total, 1)]);
+    if Missing > 0 then Summary.Caption:=Summary.Caption + '  ' + Format(sUnknownSizes, [Missing]);
+    Dialog.ActiveControl:=Buttons.CancelButton;
+    Result:=Dialog.ShowModal = mrOK;
+  finally
+    Dialog.Free;
+  end;
+end;
+
 procedure TMainForm.InternalRemoveTorrent(const Msg, MsgMulti: string; RemoveLocalData: boolean);
 var
   args: TJSONObject;
   ids: variant;
   s: string;
   i, j, id: integer;
+  Generation: QWord;
 begin
+  Generation:=RpcObj.ConnectionGeneration;
   if gTorrents.Items.Count = 0 then exit;
   gTorrents.Tag:=1;
   try
@@ -6503,7 +6849,11 @@ begin
       s:=Format(MsgMulti, [gTorrents.SelCount]);
 
     s:=TranslateString(s, True);
-    if MessageDlg('', s, mtConfirmation, mbYesNo, 0, mbNo) <> mrYes then exit;
+    if gTorrents.SelCount > 1 then begin
+      if not ConfirmSelection(ids, s) then exit;
+    end
+    else if MessageDlg('', s, mtConfirmation, mbYesNo, 0, mbNo) <> mrYes then exit;
+    if Generation <> RpcObj.ConnectionGeneration then exit;
   finally
     gTorrents.Tag:=0;
   end;
@@ -6530,7 +6880,7 @@ begin
     end;
 
     if RemoveLocalData then
-      RpcObj.RefreshNow:=RpcObj.RefreshNow + [rtSession];
+      RpcObj.Schedule([rtSession]);
   end;
 end;
 
@@ -6561,7 +6911,7 @@ begin
   end;
 
   lvFiles.Enabled:=True;
-  lvFiles.Color  :=clWindow;
+  if lvFiles.Color <> ListColor(lvFiles) then lvFiles.Color:=ListColor(lvFiles);
   FFilesTree.DownloadDir:=UTF8Encode(DownloadDir);
   FFilesTree.FillTree(ATorrentId, list, priorities, wanted);
   tabFiles.Caption:=Format('%s (%d)', [FFilesCapt, list.Count]);
@@ -6597,7 +6947,7 @@ begin
   panTransfer.ChildSizing.Layout:=cclNone;
   txStatus.Caption:=GetTorrentStatus(idx);
   tr:=GetTorrentError(t, gTorrents.Items[idxStatus, idx]);
-  txError.Constraints.MinWidth:=400;
+  if SideInspector then txError.Constraints.MinWidth:=0 else txError.Constraints.MinWidth:=400;
   if Ini.ReadBool('Translation', 'TranslateMsg', True) then
     txError.Caption:=TranslateString(tr, True)
   else
@@ -6795,6 +7145,7 @@ begin
     end;
     txLabels.Caption := s;
   end;
+  ArrangeInspector;
   DetailsUpdated;
 end;
 
@@ -6829,7 +7180,7 @@ begin
   lvTrackers.Items.BeginUpdate;
   try
     lvTrackers.Enabled:=True;
-    lvTrackers.Color:=clWindow;
+    if lvTrackers.Color <> ListColor(lvTrackers) then lvTrackers.Color:=ListColor(lvTrackers);
     for i:=0 to lvTrackers.Items.Count - 1 do
       lvTrackers.Items[idxTrackerTag, i]:=0;
 
@@ -6971,6 +7322,7 @@ begin
   UpdateUI;
 {$endif LCLcarbon}
   if (FCurDownSpeedLimit <> d) or (FCurUpSpeedLimit <> u) then begin
+    FLimitsChanged:=True;
     FCurDownSpeedLimit:=d;
     FCurUpSpeedLimit:=u;
     FillSpeedsMenu;
@@ -7003,13 +7355,38 @@ begin
   gStats.BeginUpdate;
   try
     gStats.Enabled:=True;
-    gStats.Color:=clWindow;
+    if gStats.Color <> ListColor(gStats) then gStats.Color:=ListColor(gStats);
     _Fill(1, s.Objects['current-stats']);
     _Fill(2, s.Objects['cumulative-stats']);
   finally
     gStats.EndUpdate;
   end;
   DetailsUpdated;
+end;
+
+procedure TMainForm.CommandNotice(const ACaption, ErrorText: string; State: TCommandState; Pending: Integer);
+begin
+  case State of
+    csQueued: FCommandText:=Format(sInProgress, [ACaption, Pending]);
+    csSucceeded: FCommandText:=Format(sCommandDone, [ACaption]);
+    csFailed: FCommandText:=Format(sCommandFailed, [ACaption, ErrorText]);
+    csCancelled: FCommandText:=Format(sCommandCancelled, [ACaption]);
+  end;
+  if (FHistory <> nil) and FHaveSnapshot and (State <> csQueued) then begin
+    if State = csFailed then FHistory.AddEvent(Format(shFailed, [ACaption]))
+    else FHistory.AddEvent(FCommandText);
+  end;
+  // A fast success in the same batch must not hide a rejection.
+  if State = csFailed then begin
+    FFailureExpires:=GetTickCount64 + 15000;
+    FCommandExpires:=FFailureExpires;
+  end
+  else if GetTickCount64 < FFailureExpires then exit
+  else if Pending > 0 then FCommandExpires:=High(QWord)
+  else FCommandExpires:=GetTickCount64 + 3500;
+  StatusBar.Panels[0].Text:=FCommandText;
+  StatusBar.Hint:=FCommandText;
+  StatusBar.ShowHint:=True;
 end;
 
 procedure TMainForm.CheckStatus(Fatal: boolean);
@@ -7046,7 +7423,7 @@ begin
         MessageDlg(s, mtError, [mbOK], 0);
     end;
 
-    if StatusBar.Panels[0].Text <> RpcObj.InfoStatus then begin
+    if (FCommandExpires = 0) and (StatusBar.Panels[0].Text <> RpcObj.InfoStatus) then begin
       StatusBar.Panels[0].Text:=RpcObj.InfoStatus;
       TrayIcon.Hint:=RpcObj.InfoStatus;
       if (RpcObj.Connected) and (RpcObj.Http.UserName <> '') then
@@ -7063,11 +7440,38 @@ var
   req: TJSONObject;
   ids: TJSONArray;
   i: integer;
+  ActionCaption: string;
 begin
-  if VarIsEmpty(TorrentIds) then
-    exit;
-  Application.ProcessMessages;
-  AppBusy;
+  if VarIsEmpty(TorrentIds) then begin
+    args.Free;
+    exit(False);
+  end;
+  // Interactive actions use an array of selected IDs or Null for all.
+  // Internal add/start, rename and removal depend on synchronous results.
+  ActionCaption:='';
+  if VarIsArray(TorrentIds) or VarIsNull(TorrentIds) then
+    case AAction of
+      'torrent-start':
+        if VarIsNull(TorrentIds) then ActionCaption:=acStartAllTorrents.Caption
+        else ActionCaption:=acStartTorrent.Caption;
+      'torrent-stop':
+        if VarIsNull(TorrentIds) then ActionCaption:=acStopAllTorrents.Caption
+        else ActionCaption:=acStopTorrent.Caption;
+      'torrent-start-now': ActionCaption:=acForceStartTorrent.Caption;
+      'torrent-reannounce': ActionCaption:=acReannounceTorrent.Caption;
+      'torrent-verify': ActionCaption:=acVerifyTorrent.Caption;
+      'queue-move-top': ActionCaption:=acQMoveTop.Caption;
+      'queue-move-up': ActionCaption:=acQMoveUp.Caption;
+      'queue-move-down': ActionCaption:=acQMoveDown.Caption;
+      'queue-move-bottom': ActionCaption:=acQMoveBottom.Caption;
+      'torrent-set':
+        if (args <> nil) and (args.Find('bandwidthPriority') <> nil) then
+          case args.Integers['bandwidthPriority'] of
+            TR_PRI_HIGH: ActionCaption:=acSetHighPriority.Caption;
+            TR_PRI_NORMAL: ActionCaption:=acSetNormalPriority.Caption;
+            TR_PRI_LOW: ActionCaption:=acSetLowPriority.Caption;
+          end;
+    end;
   req:=TJSONObject.Create;
   try
     req.Add('method', AAction);
@@ -7084,6 +7488,8 @@ begin
       args.Add('ids', ids);
     end;
     req.Add('arguments', args);
+    if ActionCaption <> '' then exit(RpcObj.QueueCommand(req, StripHotkey(ActionCaption)));
+    AppBusy;
     args:=RpcObj.SendRequest(req, False, 30000);
     Result:=args <> nil;
     args.Free;
@@ -7145,7 +7551,9 @@ var
   pri: string;
 begin
   Result:= false;
-  if (gTorrents.Items.Count = 0) or (PageInfo.ActivePage <> tabFiles) then exit;
+  if (gTorrents.Items.Count = 0) or (PageInfo.ActivePage <> tabFiles) or
+     (lvFiles.Items.Count = 0) or
+     not RpcObj.CanEditFiles(gTorrents.Items[idxTorrentId, gTorrents.Row]) then exit;
   SetLength(Files, lvFiles.Items.Count);
   pri:=APriority;
   j:=0;
@@ -7206,12 +7614,31 @@ procedure TMainForm.ProcessPieces(const Pieces: string; PieceCount: integer; con
 const
   MaxPieces = 4000;
 var
-  i, j, k, x, xx: integer;
+  i, j, k, x, xx, LastPixel: integer;
+  Paper, Ink, Border: TColor;
   s: string;
   R: TRect;
   bmp: TBitmap;
   c: double;
 begin
+  if ModernView then begin
+    Paper:=FPalette.Paper;
+    Ink:=FPalette.Accent;
+    Border:=FPalette.Rule;
+  end
+  else begin
+    Paper:=clWindow;
+    Ink:=clHighlight;
+    Border:=clBtnShadow;
+  end;
+  if (FTorrentProgress <> nil) and (FLastPieceCount = PieceCount) and
+     (FLastDone = Done) and (FLastPieces = Pieces) and
+     (FPieceMode = (RpcObj.RPCVersion >= 5)) and
+     (FPieceColor = ColorToRGB(Ink)) and (FPieceBackground = ColorToRGB(Paper)) and
+     (FTorrentProgress.Width = pbDownloaded.ClientWidth) then exit;
+  FPieceMode:=RpcObj.RPCVersion >= 5;
+  FPieceColor:=ColorToRGB(Ink);
+  FPieceBackground:=ColorToRGB(Paper);
   FLastPieces:=Pieces;
   FLastPieceCount:=PieceCount;
   FLastDone:=Done;
@@ -7230,10 +7657,11 @@ begin
         c:=1;
       end;
       bmp.Height:=12;
-      bmp.Canvas.Brush.Color:=clWindow;
+      bmp.Canvas.Brush.Color:=Paper;
       bmp.Canvas.FillRect(0, 0, bmp.Width, bmp.Height);
-      bmp.Canvas.Brush.Color:=clHighlight;
+      bmp.Canvas.Brush.Color:=Ink;
       x:=0;
+      LastPixel:=-1;
       s:=DecodeBase64(Pieces);
       for i:=1 to Length(s) do begin
         j:=byte(s[i]);
@@ -7242,7 +7670,8 @@ begin
             break;
           if j and $80 <> 0 then begin
             xx:=Trunc(x*c);
-            bmp.Canvas.FillRect(xx, 0, xx + 1, bmp.Height);
+            if xx <> LastPixel then bmp.Canvas.FillRect(xx, 0, xx + 1, bmp.Height);
+            LastPixel:=xx;
           end;
           Inc(x);
           j:=j shl 1;
@@ -7256,16 +7685,16 @@ begin
       if bmp <> nil then begin
         i:=bmp.Height div 3;
         FTorrentProgress.Height:=bmp.Height + 5 + i;
-        Brush.Color:=clWindow;
+        Brush.Color:=Paper;
         FillRect(0, 0, FTorrentProgress.Width, FTorrentProgress.Height);
-        Brush.Color:=clBtnShadow;
+        Brush.Color:=Border;
         R:=Rect(0, i + 3, FTorrentProgress.Width, FTorrentProgress.Height);
         FillRect(R);
         InflateRect(R, -1, -1);
         if bmp.Width > 0 then
           StretchDraw(R, bmp)
         else begin
-          Brush.Color:=clWindow;
+          Brush.Color:=Paper;
           FillRect(R);
         end;
         R:=Rect(0, 0, FTorrentProgress.Width, i + 2);
@@ -7274,13 +7703,13 @@ begin
         FTorrentProgress.Height:=14;
         R:=Rect(0, 0, FTorrentProgress.Width, FTorrentProgress.Height);
       end;
-      Brush.Color:=clBtnShadow;
+      Brush.Color:=Border;
       FillRect(R);
       InflateRect(R, -1, -1);
       x:=R.Left + Round((R.Right - R.Left)*Done/100.0);
-      Brush.Color:=clHighlight;
+      Brush.Color:=Ink;
       FillRect(R.Left, R.Top, x, R.Bottom);
-      Brush.Color:=clWindow;
+      Brush.Color:=Paper;
       FillRect(x, R.Top, R.Right, R.Bottom);
     end;
     if pbDownloaded.Height <> FTorrentProgress.Height then begin
@@ -7422,57 +7851,36 @@ begin
   end;
 end;
 
-procedure TMainform.StatusBarSizes;
+procedure TMainForm.StatusBarSizes;
 var
-  MMap: TMyHashMap;
-  ids, cidx: variant;
-  TotalSize, TotalDownloaded, TotalSizeToDownload, TorrentDownloaded, TorrentSizeToDownload: Int64;
-  i: Integer;
-  a, b, c, d: Int64;
+  TotalSize, Wanted, Remaining: Int64;
+  I: Integer;
+  Selected: Boolean;
+
+  function Bytes(Col: Integer): Int64;
+  var
+    Value: Variant;
+  begin
+    Value:=gTorrents.Items[Col, I];
+    if VarIsEmpty(Value) or VarIsNull(Value) or (Value < 0) then exit(0);
+    Result:=Value;
+  end;
+
 begin
-    try
-    if gTorrents.Items.Count > 0 then
-      begin
-        if gTorrents.SelCount > 0 then
-            ids := GetSelectedTorrents
-        else  ids := GetDisplayedTorrents;
-        TotalSize := 0;
-        TotalDownloaded := 0;
-        TotalSizeToDownload := 0;
-
-        MMap := TMyHashMap.Create;
-        for i:=0 to FTorrents.Count -1 do
-        begin
-          MMap[StrToInt(Ftorrents.Items[idxTorrentId, i])] := i;
-        end;
-
-        for i:=VarArrayLowBound(ids, 1) to VarArrayHighBound(ids, 1) do
-        begin
-          cidx := MMap[ids[i]];
-          TotalSize             := TotalSize + FTorrents.Items[idxSize, cidx];
-          TorrentSizeToDownload := FTorrents.Items[idxSizetoDowload, cidx];
-          TorrentDownloaded     := TorrentSizeToDownload * (FTorrents.Items[idxDone, cidx] / 100);
-          TotalSizeToDownload   := TotalSizeToDownload + TorrentSizeToDownload;
-          TotalDownloaded       := TotalDownloaded + TorrentDownloaded;
-        end;
-        MMap.Free;
-
-        StatusBar.Panels[4].Text:=Format(sTotalSize,[GetHumanSize(TotalSize, 0, '?')]);
-        StatusBar.Panels[5].Text:=Format(sTotalSizeToDownload,[GetHumanSize(TotalSizeToDownload, 0, '?')]);
-        StatusBar.Panels[6].Text:=Format(sTotalDownloaded,[GetHumanSize(TotalDownloaded, 0, '?')]);
-        StatusBar.Panels[7].Text:=Format(sTotalRemain,[GetHumanSize(TotalSizeToDownload - TotalDownloaded, 0, '?')]);
-    end
-    else
-    begin
-      StatusBar.Panels[4].Text:=Format(sTotalSize,[GetHumanSize(0, 0, '?')]);
-      StatusBar.Panels[5].Text:=Format(sTotalSizeToDownload,[GetHumanSize(0, 0, '?')]);
-      StatusBar.Panels[6].Text:=Format(sTotalDownloaded,[GetHumanSize(0, 0, '?')]);
-      StatusBar.Panels[7].Text:=Format(sTotalRemain,[GetHumanSize(0, 0, '?')]);
-    end;
-    except
-        gTorrents.Refresh;
-    end;
-
+  TotalSize:=0;
+  Wanted:=0;
+  Remaining:=0;
+  Selected:=gTorrents.SelCount > 0;
+  for I:=0 to gTorrents.Items.Count - 1 do begin
+    if Selected and not gTorrents.RowSelected[I] then continue;
+    Inc(TotalSize, Bytes(idxSize));
+    Inc(Wanted, Bytes(idxSizeToDowload));
+    Inc(Remaining, Bytes(idxSizeLeft));
+  end;
+  StatusBar.Panels[4].Text:=Format(sTotalSize, [GetHumanSize(TotalSize, 0, '?')]);
+  StatusBar.Panels[5].Text:=Format(sTotalSizeToDownload, [GetHumanSize(Wanted, 0, '?')]);
+  StatusBar.Panels[6].Text:=Format(sTotalDownloaded, [GetHumanSize(Wanted - Remaining, 0, '?')]);
+  StatusBar.Panels[7].Text:=Format(sTotalRemain, [GetHumanSize(Remaining, 0, '?')]);
 end;
 
 procedure TMainForm.FillDownloadDirs(CB: TComboBox; const CurFolderParam: string);
@@ -7762,6 +8170,7 @@ begin
   if (FReconnectTimeOut = -1) and Ini.ReadBool(Sec, 'Autoreconnect', False) then
         FReconnectTimeOut:=0;
   FCurConn:=mi.Caption;
+  ResetSmartViews;
   DoConnect;
 end;
 
@@ -7798,7 +8207,7 @@ begin
   finally
     req.Free;
   end;
-  RpcObj.RefreshNow:=RpcObj.RefreshNow + [rtSession];
+  RpcObj.Schedule([rtSession]);
   AppNormal;
 end;
 
@@ -8201,6 +8610,35 @@ begin
   TrayIcon.InternalUpdate;
 {$endif LCLcarbon}
 end;
+
+procedure TMainForm.UpdateNamePin;
+begin
+  if FPinName = nil then exit;
+  FPinName.Enabled:=ModernView;
+  gTorrents.PinnedFirst:=ModernView and FPinName.Checked and
+    (gTorrents.Columns.Count > 1) and (gTorrents.Columns[0].ID - 1 = idxName) and
+    gTorrents.Columns[0].Visible and (gTorrents.Columns[0].Width > 0);
+end;
+
+procedure TMainForm.ToggleNamePin(Sender: TObject);
+var
+  I: Integer;
+begin
+  FPinName.Checked:=not FPinName.Checked;
+  if FPinName.Checked then begin
+    I:=gTorrents.DataColToCol(idxName);
+    if I < 0 then exit;
+    gTorrents.Columns[I].Index:=0;
+    gTorrents.Columns[0].Visible:=True;
+    if gTorrents.Columns[0].Width < ScaleInt(40) then
+      gTorrents.Columns[0].Width:=ScaleInt(220);
+  end;
+  Ini.WriteBool('Appearance', 'PinName', FPinName.Checked);
+  UpdateNamePin;
+end;
+
+{$I smartviews_impl.inc}
+{$I appearance_impl.inc}
 
 initialization
   {$I main.lrs}

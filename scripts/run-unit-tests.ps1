@@ -8,11 +8,17 @@ if (-not (Test-Path $fpc)) {
 
 Push-Location $root
 try {
-  & $fpc '-Fu.' 'tests\test_torrentupdate.lpr'
+  New-Item -ItemType Directory -Force -Path 'units\tests' | Out-Null
+  & $fpc '-B' '-Fu.' '-FUunits\tests' '-FEtests' 'tests\test_torrentupdate.lpr'
   if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
   }
   & '.\tests\test_torrentupdate.exe'
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  $lazarus = if ($env:LAZARUS_DIR) { $env:LAZARUS_DIR } else { 'C:\lazarus' }
+  & $fpc '-B' '-Fu.' "-Fu$lazarus\components\lazutils\lib\i386-win32" '-FUunits\tests' '-FEtests' 'tests\test_smartviews.lpr'
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  & '.\tests\test_smartviews.exe'
   exit $LASTEXITCODE
 }
 finally {

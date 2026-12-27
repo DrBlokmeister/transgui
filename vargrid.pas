@@ -71,6 +71,9 @@ type
   TVarGrid = class(TCustomDrawGrid)
   private
     FFirstVisibleColumn: integer;
+    FPinnedFirst: Boolean;
+    procedure SetPinnedFirst(Value: Boolean);
+  private
     FHideSelection: boolean;
     FImages: TImageList;
     FItems: TVarList;
@@ -118,6 +121,7 @@ type
     procedure DoSearchTimer(Sender: TObject);
 
   protected
+    function FirstGridColumn: Integer; override;
     procedure SizeChanged(OldColCount, OldRowCount: Integer); override;
     procedure DrawCell(aCol,aRow: Integer; aRect: TRect; aState:TGridDrawState); override;
     procedure ColRowMoved(IsColumn: Boolean; FromIndex,ToIndex: Integer); override;
@@ -149,12 +153,16 @@ type
     procedure DoEditorHide; override;
 
   public
+    RowPadding: Integer;
+    OnGroupHeader: TCellNotifyEvent;
+    property PinnedFirst: Boolean read FPinnedFirst write SetPinnedFirst;
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
     function EditorByStyle(Style: TColumnButtonStyle): TWinControl; override;
     procedure RemoveSelection;
     procedure SelectAll;
     procedure Sort; reintroduce;
+    procedure RefreshDataRow(Index: Integer);
     function ColToDataCol(ACol: integer): integer;
     function DataColToCol(ADataCol: integer): integer;
     procedure EnsureSelectionVisible;
@@ -489,7 +497,7 @@ var
 begin
   with Message.HintInfo^ do begin
     pt:=MouseToCell(CursorPos);
-    if (pt.x >= FixedCols) and (pt.y >= 0) then begin
+    if (pt.x >= FirstGridColumn) and (pt.y >= 0) then begin
       R:=CellRect(pt.x, pt.y);
       if PtInRect(R, CursorPos) then begin
         SetupCell(pt.x, pt.y, [], ca);
@@ -571,6 +579,22 @@ begin
   FCurSearch:='';
 end;
 
+// Keep data columns mapped to their real indexes when column zero is frozen.
+// LCL uses FirstGridColumn for column metadata and FixedCols for scrolling.
+function TVarGrid.FirstGridColumn: Integer;
+begin
+  if FPinnedFirst then Result:=0 else Result:=inherited FirstGridColumn;
+end;
+
+procedure TVarGrid.SetPinnedFirst(Value: Boolean);
+begin
+  if FPinnedFirst = Value then exit;
+  FPinnedFirst:=Value;
+  FixedCols:=Ord(Value);
+  UpdateColumnsMap;
+  Invalidate;
+end;
+
 procedure TVarGrid.SizeChanged(OldColCount, OldRowCount: Integer);
 begin
   if not FItemsChanging and (FItems <> nil) then begin
@@ -594,7 +618,7 @@ begin
   RR:=aRect;
   IsHeader:=(gdFixed in aState) and (aRow=0) and (aCol>=FirstGridColumn);
   if not IsHeader and MultiSelect and (FSelCount > 0) then
-    if (aRow >= FixedRows) and (aCol >= FixedCols) and RowSelected[aRow - FixedRows] then
+    if (aRow >= FixedRows) and (aCol >= FirstGridColumn) and RowSelected[aRow - FixedRows] then
       Include(aState, gdSelected)
     else
       Exclude(aState, gdSelected);
@@ -683,7 +707,7 @@ begin
           DrawCellText(aCol, aRow, aRect, aState, ca.Text);
 }
           with aRect do begin
-            Inc(Top, 2);
+            Inc(Top, 2 + RowPadding div 2);
             Inc(Left, constCellPadding);
             Dec(Right, constCellPadding);
             if Right<Left then
@@ -736,6 +760,10 @@ begin
       aState:=aState - [gdSelected];
   end;
   inherited PrepareCanvas(aCol, aRow, aState);
+  if (RowPadding > 0) and (gdSelected in aState) and not (gdFixed in aState) then begin
+    Canvas.Font.Color:=Font.Color;
+    Canvas.Brush.Color:=SelectedColor;
+  end;
   with Canvas do
     if (Font.Color = clWindow) and (Brush.Color = clHighlight) then begin
       Font.Color:=clHighlightText;
@@ -763,6 +791,16 @@ begin
 {$endif LCLcarbon}
   CheckBoxClicked:=False;
   pt:=MouseToCell(Point(X,Y));
+  if Assigned(OnGroupHeader) and (Button = mbLeft) and (pt.y >= FixedRows) and
+    (pt.y - FixedRows < FItems.Count) and VarIsNull(FItems[0, pt.y - FixedRows]) then begin
+    OnGroupHeader(Self, pt.x, pt.y - FixedRows, 0);
+    exit;
+  end;
+  if FPinnedFirst and (pt.x = 0) and (Button = mbLeft) and (pt.y = 0) and
+    (Cursor <> crHSplit) then begin
+    HeaderClick(True, 0);
+    exit;
+  end;
   if ssLeft in Shift then begin
     SetupCell(pt.x, pt.y, [], ca);
     RR:=CellRect(pt.x, pt.y);
@@ -796,14 +834,14 @@ begin
   end;
   if (ssRight in Shift) {$ifdef darwin} or (Shift*[ssLeft, ssCtrl] = [ssLeft, ssCtrl]) {$endif} then begin
     SetFocus;
-    if (pt.x >= FixedCols) and (pt.y >= FixedRows) then begin
+    if (pt.x >= FirstGridColumn) and (pt.y >= FixedRows) then begin
       if MultiSelect and (SelCount > 0) and not RowSelected[pt.y - FixedRows] then
         RemoveSelection;
       Row:=pt.y - FixedRows;
     end;
   end
   else
-    if MultiSelect and (ssLeft in Shift) and (pt.x >= FixedCols) and (pt.y >= FixedRows) then begin
+    if MultiSelect and (ssLeft in Shift) and (pt.x >= FirstGridColumn) and (pt.y >= FixedRows) then begin
       if IsCtrl then begin
         if SelCount = 0 then
           RowSelected[Row]:=True;
@@ -819,6 +857,11 @@ begin
           FAnchor:=-1;
         end;
     end;
+  if FPinnedFirst and (pt.x = 0) and (pt.y >= FixedRows) and (Button = mbLeft) then begin
+    SetFocus;
+    Row:=pt.y - FixedRows;
+    exit;
+  end;
   inherited MouseDown(Button, Shift, X, Y);
 end;
 
@@ -915,8 +958,7 @@ begin
   if Assigned(FOnQuickSearch) then begin
     r:=i;
     FOnQuickSearch(Self, FCurSearch, r);
-    if r <> i then
-      Row:=r;
+    if (r >= 0) and (r <> Row) and (r < FItems.Count) then Row:=r;
   end
   else begin
     i:=FindRow(FCurSearch, i);
@@ -982,7 +1024,7 @@ procedure TVarGrid.VisualChange;
 begin
   inherited VisualChange;
   if HandleAllocated then
-    DefaultRowHeight:=Canvas.TextHeight('Xy') + 5;
+    DefaultRowHeight:=Canvas.TextHeight('Xy') + 5 + RowPadding;
   UpdateColumnsMap;
 end;
 
@@ -1048,7 +1090,7 @@ procedure TVarGrid.GetCheckBoxState(const aCol, aRow: Integer; var aState: TChec
 var
   s: string;
 begin
-  if (aCol >= FixedCols) and (aRow >= FixedRows) then begin
+  if (aCol >= FirstGridColumn) and (aRow >= FixedRows) then begin
     s:=Items[ColToDataCol(aCol), aRow - FixedRows];
     with Columns[GridColumnFromColumnIndex(aCol)] do
       if s = ValueChecked then
@@ -1066,7 +1108,7 @@ procedure TVarGrid.SetCheckboxState(const aCol, aRow: Integer; const aState: TCh
 var
   s: string;
 begin
-  if (aCol >= FixedCols) and (aRow >= FixedRows) then begin
+  if (aCol >= FirstGridColumn) and (aRow >= FixedRows) then begin
     with Columns[GridColumnFromColumnIndex(aCol)] do
       case aState of
         cbUnchecked:
@@ -1094,7 +1136,7 @@ begin
   CellAttribs.Expanded:=True;
   if (ACol < 0) or (ARow < 0) then
     exit;
-  if ACol >= FixedCols then begin
+  if ACol >= FirstGridColumn then begin
     dc:=ColToDataCol(ACol);
     if ARow >= FixedRows then begin
       v:=Items[dc, ARow - FixedRows];
@@ -1106,7 +1148,7 @@ begin
   end
   else
     dc:=-1;
-  DoOnCellAttributes(ACol - FixedCols, ARow - FixedRows, dc, AState, CellAttribs);
+  DoOnCellAttributes(ACol - FirstGridColumn, ARow - FixedRows, dc, AState, CellAttribs);
 end;
 
 procedure TVarGrid.DoOnCheckBoxClick(ACol, ARow: integer);
@@ -1117,7 +1159,7 @@ var
 begin
   if Assigned(FOnCheckBoxClick) then begin
     dc:=ColToDataCol(ACol);
-    c:=ACol - FixedCols;
+    c:=ACol - FirstGridColumn;
     FOnCheckBoxClick(Self, c, ARow - FixedRows, dc);
     if (SelCount > 0) and RowSelected[ARow - FixedRows] then begin
       SetupCell(ACol, ARow, [], ca);
@@ -1135,7 +1177,7 @@ end;
 procedure TVarGrid.DoOnTreeButtonClick(ACol, ARow: integer);
 begin
   if Assigned(FOnTreeButtonClick) then
-    FOnTreeButtonClick(Self, ACol - FixedCols, ARow - FixedRows, ColToDataCol(ACol));
+    FOnTreeButtonClick(Self, ACol - FirstGridColumn, ARow - FixedRows, ColToDataCol(ACol));
 end;
 
 function TVarGrid.DoMouseWheelDown(Shift: TShiftState; MousePos: TPoint): Boolean;
@@ -1230,6 +1272,7 @@ procedure TVarGrid.RemoveSelection;
 var
   i: integer;
 begin
+  FAnchor:=-1;
   for i:=0 to FItems.Count - 1 do
     RowSelected[i]:=False;
   FSelCount:=0;
@@ -1241,6 +1284,13 @@ var
 begin
   for i:=0 to FItems.Count - 1 do
     RowSelected[i]:=True;
+end;
+
+procedure TVarGrid.RefreshDataRow(Index: Integer);
+begin
+  Inc(Index, FixedRows);
+  if (Index >= TopRow) and (Index <= TopRow + VisibleRowCount + 1) then
+    InvalidateRow(Index);
 end;
 
 procedure TVarGrid.Sort;
@@ -1270,7 +1320,7 @@ end;
 
 function TVarGrid.ColToDataCol(ACol: integer): integer;
 begin
-  if (ACol >= FixedCols) and (ACol <= High(FColumnsMap)) then
+  if (ACol >= FirstGridColumn) and (ACol <= High(FColumnsMap)) then
     Result:=FColumnsMap[ACol]
   else
     Result:=-1;
@@ -1280,7 +1330,7 @@ function TVarGrid.DataColToCol(ADataCol: integer): integer;
 var
   i: integer;
 begin
-  for i:=FixedCols to High(FColumnsMap) do
+  for i:=FirstGridColumn to High(FColumnsMap) do
     if FColumnsMap[i] = ADataCol then begin
       Result:=i;
       exit;
@@ -1401,6 +1451,10 @@ begin
     // Draw Fixed Columns
     For aCol:=0 to FixedCols-1 do begin
       gds:=[gdFixed];
+      if FPinnedFirst and (ARow >= FixedRows) then begin
+        gds:=[];
+        if ARow = inherited Row then Include(gds, gdSelected);
+      end;
       ColRowToOffset(True, True, aCol, R.Left, R.Right);
       // is this column within the ClipRect?
       if (R.Right > R.Left) and HorizontalIntersect(R, ClipArea) then
@@ -1449,7 +1503,7 @@ function TVarGrid.GetEditText(ACol, ARow: Longint): string;
 begin
   Result:=GetCells(ACol, ARow);
   if Assigned(OnGetEditText) then
-    OnGetEditText(self, aCol - FixedCols, aRow - FixedRows, Result);
+    OnGetEditText(self, aCol - FirstGridColumn, aRow - FixedRows, Result);
 end;
 
 procedure TVarGrid.SetEditText(ACol, ARow: Longint; const Value: string);
@@ -1459,7 +1513,7 @@ begin
   if not (gfEditingDone in GridFlags) then
     exit;
   if Assigned(OnSetEditText) then
-    OnSetEditText(Self, aCol - FixedCols, aRow - FixedRows, Value)
+    OnSetEditText(Self, aCol - FirstGridColumn, aRow - FixedRows, Value)
   else begin
     dc:=ColToDataCol(ACol);
     if ARow >= FixedRows then

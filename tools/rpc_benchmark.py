@@ -25,7 +25,7 @@ DEFAULT_RPC_PASSWORD = ""
 TORRENT_FIELDS = [
     "id", "name", "status", "errorString", "announceResponse",
     "recheckProgress", "sizeWhenDone", "leftUntilDone", "rateDownload",
-    "rateUpload", "trackerStats", "metadataPercentComplete",
+    "rateUpload", "trackerStats", "metadataPercentComplete", "downloadDir",
 ]
 
 

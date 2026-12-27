@@ -36,10 +36,11 @@ interface
 
 uses
   Classes, SysUtils, Forms, httpsend, syncobjs, fpjson, jsonparser, ssl_openssl,
-  ZStream, jsonscanner;
+  ZStream, jsonscanner, TorrentUpdate;
 
 resourcestring
   sTransmissionAt = 'Transmission%s at %s:%s';
+  sMoveUnconfirmed = 'The destination was not confirmed in time. Check the current location before trying again.';
 
 const
   DefaultRpcPath = '/transmission/rpc';
@@ -49,7 +50,28 @@ type
   TRefreshTypes = (rtTorrents, rtDetails, rtSession);
   TRefreshType = set of TRefreshTypes;
 
+  TSpaceCallback = procedure(const Path: string; Bytes: Double) of object;
+  TCommandState = (csQueued, csSucceeded, csFailed, csCancelled);
+  TCommandNotice = procedure(const Caption, ErrorText: string; State: TCommandState; Pending: Integer) of object;
+  TRpcCommand = class
+    Request: TJSONObject;
+    Caption, ErrorText: string;
+    Generation, CheckAt, Deadline: QWord;
+    Delay: Integer;
+    VerifyMove: Boolean;
+    destructor Destroy; override;
+    function MoveQuery: TJSONObject;
+    function AtDestination(Reply: TJSONObject): Boolean;
+  end;
   TRpc = class;
+
+  // Only the polling thread owns this cache. Commit the body together with
+  // its parsed response after Synchronize confirms that the GUI applied it.
+  PListCache = ^TListCache;
+  TListCache = record
+    Previous, Candidate: RawByteString;
+    Repeated, IsTable: Boolean;
+  end;
 
   { TRpcThread }
 
@@ -57,6 +79,26 @@ type
   private
     ResultData: TJSONData;
     FRpc: TRpc;
+    FPrevious: TJSONObject;
+    FPreviousTable: Boolean;
+    FAdaptiveTrackerRefresh: Boolean;
+    FLastTrackerPoll: QWord;
+    FSlimPolls: Integer;
+    FCache: TListCache;
+    FDelta: TTorrentDelta;
+    FApplied: Boolean;
+    FSpaceGeneration: QWord;
+    FSpacePath: string;
+    FSpaceBytes: Double;
+    FCommand: TRpcCommand;
+    FDetailGeneration: QWord;
+    FDetailId: Cardinal;
+    function MergeSlimList(Table: TJSONArray): Boolean;
+    function CheckFreeSpace: Boolean;
+    procedure ApplyFreeSpace;
+    function CheckCommand: Boolean;
+    procedure CompleteCommand;
+    function CurrentDetails: Boolean;
 
     function GetAdvInfo: TAdvInfoType;
     function GetCurTorrentId: cardinal;
@@ -80,7 +122,6 @@ type
     procedure DoFillStats;
     procedure DoFillSessionInfo;
     procedure NotifyCheckStatus;
-    procedure CheckStatusHandler(Data: PtrInt);
   protected
     procedure Execute; override;
   public
@@ -105,6 +146,21 @@ type
     FMainThreadId: TThreadID;
     FRpcPath: string;
     FPeriodicRefreshSuspendCount: Integer;
+    FSpaceGeneration: QWord;
+    FSpacePath: string;
+    FSpaceCallback: TSpaceCallback;
+    FSpacePending: Boolean;
+    FRefreshNow: TRefreshType;
+    FRequestFullInfo: Boolean;
+    FCommands: TList;
+    FConnectionGeneration, FDetailGeneration, FFilesGeneration: QWord;
+    FCurTorrentId: Cardinal;
+    FAdvInfo: TAdvInfoType;
+    procedure SetCurTorrentId(Value: Cardinal);
+    procedure SetAdvInfo(Value: TAdvInfoType);
+    procedure CheckStatusHandler(Data: PtrInt);
+    function GetRefreshNow: TRefreshType;
+    function TakeRefresh(Kind: TRefreshTypes): Boolean;
 
     function GetConnected: boolean;
     function GetConnecting: boolean;
@@ -121,13 +177,20 @@ type
     RpcThread: TRpcThread;
     Url: string;
     RefreshInterval: TDateTime;
-    CurTorrentId: cardinal;
-    AdvInfo: TAdvInfoType;
-    RefreshNow: TRefreshType;
-    RequestFullInfo: boolean;
+    OnCommand: TCommandNotice;
     ReconnectAllowed: boolean;
     RequestStartTime: TDateTime;
 
+    property CurTorrentId: Cardinal read FCurTorrentId write SetCurTorrentId;
+    property AdvInfo: TAdvInfoType read FAdvInfo write SetAdvInfo;
+    property ConnectionGeneration: QWord read FConnectionGeneration;
+    property RefreshNow: TRefreshType read GetRefreshNow;
+    procedure Schedule(What: TRefreshType);
+    procedure RequestFullInfo;
+    function QueueCommand(Req: TJSONObject; const Caption: string; VerifyMove: Boolean = False): Boolean;
+    function CanEditFiles(TorrentId: Cardinal): Boolean;
+    function QueueFreeSpace(const Path: string; Callback: TSpaceCallback): QWord;
+    procedure CancelFreeSpace(Generation: QWord);
     constructor Create;
     destructor Destroy; override;
     procedure InitSSL;
@@ -141,8 +204,9 @@ type
     procedure ResumePeriodicRefresh;
     function PeriodicRefreshSuspended: Boolean;
 
-    function SendRequest(req: TJSONObject; ReturnArguments: boolean = True; ATimeOut: integer = -1): TJSONObject;
-    function RequestInfo(TorrentId: integer; const Fields: array of const; const ExtraFields: array of string): TJSONObject;
+    function SendRequest(req: TJSONObject; ReturnArguments: boolean = True; ATimeOut: integer = -1;
+      Cache: PListCache = nil; CommandError: PString = nil): TJSONObject;
+    function RequestInfo(TorrentId: integer; const Fields: array of const; const ExtraFields: array of string; Cache: PListCache = nil): TJSONObject;
     function RequestInfo(TorrentId: integer; const Fields: array of const): TJSONObject;
 
     property Status: string read GetStatus write SetStatus;
@@ -167,22 +231,185 @@ var
   object_tor : TJSONObject;
   i, j : integer;
 begin
-  fields:=reply.Arrays['torrents'].Arrays[0];
-  out_torrents:=TJSONArray.Create;
-  for i:=1 to reply.Arrays['torrents'].Count - 1 do
-  begin
-    array_tor:=reply.Arrays['torrents'].Arrays[i];
-    object_tor:=TJSONObject.Create;
-    for j:=0 to fields.Count - 1 do
-      object_tor.Add(fields.Items[j].AsString, array_tor.Items[j].Clone);
-
-    out_torrents.Add(object_tor);
+  if reply = nil then exit(nil);
+  try
+    array_tor:=reply.Arrays['torrents'];
+    out_torrents:=TJSONArray.Create;
+    try
+      if array_tor.Count > 0 then begin
+        fields:=array_tor.Arrays[0];
+        for i:=1 to array_tor.Count - 1 do begin
+          object_tor:=TJSONObject.Create;
+          out_torrents.Add(object_tor);
+          if array_tor.Arrays[i].Count <> fields.Count then
+            raise EConvertError.Create('Invalid Transmission table row');
+          for j:=0 to fields.Count - 1 do
+            object_tor.Add(fields.Strings[j], array_tor.Arrays[i].Extract(0));
+        end;
+      end;
+      Result:=TJSONObject.Create(['torrents', out_torrents]);
+      out_torrents:=nil;
+    finally
+      out_torrents.Free;
+    end;
+  finally
+    reply.Free;
   end;
-  Result:=TJSONObject.Create(['torrents', out_torrents]);
-  reply.Free;
+end;
+
+{ TRpcCommand }
+
+destructor TRpcCommand.Destroy;
+begin
+  Request.Free;
+  inherited Destroy;
+end;
+
+function TRpcCommand.MoveQuery: TJSONObject;
+var
+  Args: TJSONObject;
+begin
+  // Keep the probe independent of the current selection and grid filters.
+  Result:=TJSONObject.Create;
+  Result.Add('method', 'torrent-get');
+  Args:=TJSONObject.Create;
+  Result.Add('arguments', Args);
+  Args.Add('ids', Request.Objects['arguments'].Arrays['ids'].Clone);
+  Args.Add('fields', TJSONArray.Create(['id', 'downloadDir']));
+end;
+
+function TRpcCommand.AtDestination(Reply: TJSONObject): Boolean;
+
+  function DirectoryKey(const Path: string): string;
+  begin
+    Result:=Path;
+    while (Length(Result) > 1) and (Result[Length(Result)] in ['/', '\']) do
+      SetLength(Result, Length(Result) - 1);
+  end;
+
+var
+  Ids, Rows: TJSONArray;
+  Remaining: TStringList;
+  Destination: string;
+  I, Index: Integer;
+begin
+  Result:=False;
+  Ids:=Request.Objects['arguments'].Arrays['ids'];
+  Rows:=Reply.Arrays['torrents'];
+  if (Rows.Count <> Ids.Count) or (Ids.Count = 0) then exit;
+  Destination:=DirectoryKey(UTF8Encode(Request.Objects['arguments'].Strings['location']));
+  Remaining:=TStringList.Create;
+  try
+    Remaining.Sorted:=True;
+    for I:=0 to Ids.Count - 1 do Remaining.Add(IntToStr(Ids.Integers[I]));
+    for I:=0 to Rows.Count - 1 do begin
+      if DirectoryKey(UTF8Encode(Rows.Objects[I].Strings['downloadDir'])) <> Destination then exit;
+      if not Remaining.Find(IntToStr(Rows.Objects[I].Integers['id']), Index) then exit;
+      Remaining.Delete(Index);
+    end;
+    Result:=Remaining.Count = 0;
+  finally
+    Remaining.Free;
+  end;
 end;
 
 { TRpcThread }
+
+function TRpcThread.CheckCommand: Boolean;
+var
+  I, TimeOut: Integer;
+  Candidate: TRpcCommand;
+  Probe, Reply: TJSONObject;
+  Checking: Boolean;
+begin
+  Result:=False;
+  // The list owns requests until their final GUI notification. Disconnect
+  // terminates and joins the worker before cancelling any remaining entries.
+  FRpc.Lock;
+  try
+    if Terminated then exit;
+    for I:=0 to FRpc.FCommands.Count - 1 do begin
+      Candidate:=TRpcCommand(FRpc.FCommands[I]);
+      if Candidate.CheckAt > GetTickCount64 then continue;
+      FCommand:=Candidate;
+      Result:=True;
+      break;
+    end;
+  finally
+    FRpc.Unlock;
+  end;
+  if not Result or Terminated then exit;
+  Probe:=nil;
+  Reply:=nil;
+  Checking:=FCommand.CheckAt <> 0;
+  try
+    try
+      if Checking then begin
+        if GetTickCount64 >= FCommand.Deadline then
+          FCommand.ErrorText:=sMoveUnconfirmed
+        else begin
+          Probe:=FCommand.MoveQuery;
+          TimeOut:=FCommand.Deadline - GetTickCount64;
+          if TimeOut > 3000 then TimeOut:=3000;
+          if TimeOut < 1 then TimeOut:=1;
+          Reply:=FRpc.SendRequest(Probe, True, TimeOut, nil, @FCommand.ErrorText);
+        end;
+      end
+      else
+        Reply:=FRpc.SendRequest(FCommand.Request, False, 30000, nil, @FCommand.ErrorText);
+      if Reply = nil then begin
+        if FCommand.ErrorText = '' then FCommand.ErrorText:=sUnknown;
+      end
+      else if FCommand.VerifyMove and (not Checking or not FCommand.AtDestination(Reply)) then begin
+        // Only repeat the read. Let other commands, list and details run
+        // while Transmission finishes the move in the background.
+        if not Checking then begin
+          FCommand.Deadline:=GetTickCount64 + 20000;
+          FCommand.Delay:=200;
+        end;
+        FCommand.CheckAt:=GetTickCount64 + FCommand.Delay;
+        if FCommand.CheckAt > FCommand.Deadline then FCommand.CheckAt:=FCommand.Deadline;
+        if FCommand.Delay < 1600 then FCommand.Delay:=FCommand.Delay * 2;
+        exit;
+      end;
+    except
+      on E: Exception do FCommand.ErrorText:=E.Message;
+    end;
+  finally
+    Probe.Free;
+    Reply.Free;
+  end;
+  if not Terminated then Synchronize(@CompleteCommand);
+  FCommand:=nil;
+end;
+
+procedure TRpcThread.CompleteCommand;
+var
+  State: TCommandState;
+begin
+  if Terminated or (FCommand.Generation <> FRpc.ConnectionGeneration) then exit;
+  FRpc.FCommands.Remove(FCommand);
+  try
+    if FCommand.ErrorText = '' then State:=csSucceeded else State:=csFailed;
+    // A timeout may have happened after the daemon acted. Reconcile once
+    // without automatically retrying a mutation.
+    FLastTrackerPoll:=0;
+    FRpc.Schedule([rtTorrents, rtDetails]);
+    if Assigned(FRpc.OnCommand) then
+      FRpc.OnCommand(FCommand.Caption, FCommand.ErrorText, State, FRpc.FCommands.Count);
+  finally
+    FCommand.Free;
+  end;
+end;
+
+function TRpcThread.CurrentDetails: Boolean;
+begin
+  // Called on the GUI thread. Ignore old requests even after A -> B -> A.
+  Result:=not Terminated and (FRpc.RpcThread = Self) and
+    (FDetailGeneration = FRpc.FDetailGeneration) and (FDetailId = FRpc.CurTorrentId);
+  if Result and (ResultData is TJSONObject) and (FRpc.AdvInfo <> aiStats) then
+    Result:=TJSONObject(ResultData).Get('id', -1) = Int64(FDetailId);
+end;
 
 procedure TRpcThread.Execute;
 var
@@ -200,24 +427,30 @@ begin
     tt:=Now;
     while not Terminated do begin
       if not FRpc.PeriodicRefreshSuspended and (Now - t >= RefreshInterval) then begin
-        FRpc.RefreshNow:=FRpc.RefreshNow + [rtTorrents, rtDetails];
+        FRpc.Schedule([rtTorrents, rtDetails]);
         t:=Now;
       end;
       if Now - tt >= RefreshInterval*5 then begin
-        Include(FRpc.RefreshNow, rtSession);
+        FRpc.Schedule([rtSession]);
         tt:=Now;
       end;
 
-      if Status = '' then
-        if (rtTorrents in FRpc.RefreshNow) and not FRpc.PeriodicRefreshSuspended then begin
+      if (Status = '') and not CheckFreeSpace and not CheckCommand then
+        if FRpc.TakeRefresh(rtTorrents) then begin
           GetTorrents;
-          Exclude(FRpc.RefreshNow, rtTorrents);
           t:=Now;
         end
         else
-          if (rtDetails in FRpc.RefreshNow) and not FRpc.PeriodicRefreshSuspended then begin
-            i:=CurTorrentId;
-            ai:=AdvInfo;
+          if FRpc.TakeRefresh(rtDetails) then begin
+            FRpc.Lock;
+            try
+              FDetailGeneration:=FRpc.FDetailGeneration;
+              FDetailId:=FRpc.CurTorrentId;
+              i:=FDetailId;
+              ai:=FRpc.AdvInfo;
+            finally
+              FRpc.Unlock;
+            end;
             if i <> 0 then begin
               case ai of
                 aiGeneral:
@@ -236,34 +469,74 @@ begin
                 GetStats;
             end;
 
-            if (i = CurTorrentId) and (ai = AdvInfo) then
-              Exclude(FRpc.RefreshNow, rtDetails);
+            FRpc.Lock;
+            try
+              if FDetailGeneration <> FRpc.FDetailGeneration then
+                Include(FRpc.FRefreshNow, rtDetails);
+            finally
+              FRpc.Unlock;
+            end;
           end
           else
-            if rtSession in FRpc.RefreshNow then begin
+            if FRpc.TakeRefresh(rtSession) then
               GetSessionInfo;
-              Exclude(FRpc.RefreshNow, rtSession);
-            end;
 
       if Status <> '' then begin
         NotifyCheckStatus;
         Sleep(100);
       end;
 
-      if FRpc.RefreshNow = [] then
-        Sleep(50);
-      if FRpc.PeriodicRefreshSuspended then
-        Sleep(50);
+      if (FRpc.RefreshNow = []) or FRpc.PeriodicRefreshSuspended then
+        Sleep(25);
     end;
   except
     Status:=Exception(ExceptObject).Message;
-    FRpc.RpcThread:=nil;
     NotifyCheckStatus;
   end;
-  FRpc.RpcThread:=nil;
   FRpc.FConnected:=False;
   FRpc.FRPCVersion:=0;
-  Sleep(20);
+end;
+
+function TRpcThread.CheckFreeSpace: Boolean;
+var
+  Req, Args, Reply: TJSONObject;
+begin
+  FRpc.Lock;
+  try
+    Result:=FRpc.FSpacePending;
+    if not Result then exit;
+    FRpc.FSpacePending:=False;
+    FSpaceGeneration:=FRpc.FSpaceGeneration;
+    FSpacePath:=FRpc.FSpacePath;
+  finally
+    FRpc.Unlock;
+  end;
+  FSpaceBytes:=-1;
+  Req:=TJSONObject.Create;
+  Reply:=nil;
+  try
+    Req.Add('method', 'free-space');
+    Args:=TJSONObject.Create;
+    Req.Add('arguments', Args);
+    Args.Add('path', UTF8Decode(FSpacePath));
+    Reply:=FRpc.SendRequest(Req, True, 3000);
+    if Reply <> nil then
+      FSpaceBytes:=Reply.Get('size-bytes', -1.0)
+    else
+      Status:='';
+  finally
+    Reply.Free;
+    Req.Free;
+  end;
+  if not Terminated then Synchronize(@ApplyFreeSpace);
+end;
+
+procedure TRpcThread.ApplyFreeSpace;
+begin
+  // Registration, cancellation and delivery all happen on the GUI thread.
+  if not Terminated and Assigned(FRpc.FSpaceCallback) and
+     IsCurrentGeneration(FSpaceGeneration, FRpc.FSpaceGeneration) then
+    FRpc.FSpaceCallback(FSpacePath, FSpaceBytes);
 end;
 
 constructor TRpcThread.Create;
@@ -273,6 +546,7 @@ end;
 
 destructor TRpcThread.Destroy;
 begin
+  FPrevious.Free;
   inherited Destroy;
 end;
 
@@ -286,12 +560,14 @@ var
   Started: QWord;
 begin
   Started:=TimingStart;
-  MainForm.FillTorrentsList(ResultData as TJSONArray);
+  if not Terminated then
+    FApplied:=MainForm.FillTorrentsList(ResultData as TJSONArray, FDelta);
   TimingLog(Format('FillTorrentsList total: %d ms', [TimingElapsed(Started)]));
 end;
 
 procedure TRpcThread.DoFillPeersList;
 begin
+  if not CurrentDetails then exit;
   MainForm.FillPeersList(ResultData as TJSONArray);
 end;
 
@@ -300,6 +576,8 @@ var
   t: TJSONObject;
   dir: widestring;
 begin
+  if not CurrentDetails or (MainForm.lvFiles.Tag <> 0) then exit;
+  FRpc.FFilesGeneration:=0;
   if ResultData = nil then begin
     MainForm.ClearDetailsInfo;
     exit;
@@ -310,20 +588,24 @@ begin
   else
     dir:='';
   MainForm.FillFilesList(t.Integers['id'], t.Arrays['files'], t.Arrays['priorities'], t.Arrays['wanted'], dir);
+  FRpc.FFilesGeneration:=FDetailGeneration;
 end;
 
 procedure TRpcThread.DoFillInfo;
 begin
+  if not CurrentDetails then exit;
   MainForm.FillGeneralInfo(ResultData as TJSONObject);
 end;
 
 procedure TRpcThread.DoFillTrackersList;
 begin
+  if not CurrentDetails then exit;
   MainForm.FillTrackersList(ResultData as TJSONObject);
 end;
 
 procedure TRpcThread.DoFillStats;
 begin
+  if not CurrentDetails then exit;
   MainForm.FillStatistics(ResultData as TJSONObject);
 end;
 
@@ -335,10 +617,10 @@ end;
 procedure TRpcThread.NotifyCheckStatus;
 begin
   if not Terminated then
-    Application.QueueAsyncCall(@CheckStatusHandler, 0);
+    Application.QueueAsyncCall(@FRpc.CheckStatusHandler, 0);
 end;
 
-procedure TRpcThread.CheckStatusHandler(Data: PtrInt);
+procedure TRpc.CheckStatusHandler(Data: PtrInt);
 begin
   if csDestroying in MainForm.ComponentState then exit;
   MainForm.CheckStatus;
@@ -398,6 +680,43 @@ begin
   end;
 end;
 
+function TRpcThread.MergeSlimList(Table: TJSONArray): Boolean;
+var
+  Probe: TTrackerProbe;
+  Previous, Rows: TJSONArray;
+  Req, Args, Reply: TJSONObject;
+  ProbeError: string;
+begin
+  Result:=False;
+  Previous:=FPrevious.Arrays['torrents'];
+  Probe:=TTrackerProbe.Create;
+  Req:=nil;
+  Reply:=nil;
+  Rows:=nil;
+  try
+    if not Probe.Prepare(Previous, Table, CurTorrentId) then exit;
+    if Probe.Ids.Count > 0 then begin
+      Req:=TJSONObject.Create;
+      Req.Add('method', 'torrent-get');
+      Args:=TJSONObject.Create;
+      Req.Add('arguments', Args);
+      Args.Add('ids', Probe.Ids.Clone);
+      Args.Add('fields', TJSONArray.Create(['id', 'trackerStats']));
+      Reply:=FRpc.SendRequest(Req, True, 3000, nil, @ProbeError);
+      if (Reply = nil) or not (Reply.Find('torrents') is TJSONArray) then exit;
+      Rows:=Reply.Arrays['torrents'];
+      if not Probe.Matches(Rows) then exit;
+    end;
+    if Terminated or not MergeTorrentTable(Previous, Table, FDelta, True) then exit;
+    Probe.Apply(Previous, Rows, FDelta);
+    Result:=True;
+  finally
+    Reply.Free;
+    Req.Free;
+    Probe.Free;
+  end;
+end;
+
 function TRpcThread.GetTorrents: boolean;
 var
   args: TJSONObject;
@@ -405,7 +724,24 @@ var
   sl: TStringList;
   i: integer;
   Started, SynchronizeStarted: QWord;
+  FullInfo, Merged, Slim: Boolean;
+  RawTable: TJSONObject;
+
+  function RequestList(IncludeTrackers: Boolean): TJSONObject;
+  var
+    K: Integer;
+  begin
+    FCache.Repeated:=False;
+    SetLength(ExtraFields, sl.Count + Ord(IncludeTrackers));
+    for K:=0 to sl.Count - 1 do ExtraFields[K]:=sl[K];
+    if IncludeTrackers then ExtraFields[sl.Count]:='trackerStats';
+    Result:=FRpc.RequestInfo(0, ['id', 'name', 'status', 'errorString', 'announceResponse', 'recheckProgress',
+                              'sizeWhenDone', 'leftUntilDone', 'rateDownload', 'rateUpload',
+                              'metadataPercentComplete'], ExtraFields, @FCache);
+  end;
+
 begin
+  Merged:=False;
   Result:=False;
   Started:=TimingStart;
   sl:=TStringList.Create;
@@ -413,13 +749,15 @@ begin
     FRpc.Lock;
     try
       sl.CommaText:=FRpc.FTorrentFields;
+      FullInfo:=FRpc.FRequestFullInfo;
+      FRpc.FRequestFullInfo:=False;
     finally
       FRpc.Unlock;
     end;
 
     if FRpc.RPCVersion < 7 then begin
       i:=sl.IndexOf('trackers');
-      if FRpc.RequestFullInfo then begin
+      if FullInfo then begin
         if i < 0 then
           sl.Add('trackers');
       end
@@ -428,37 +766,115 @@ begin
           sl.Delete(i);
     end;
 
-    i:=sl.IndexOf('downloadDir');
-    if FRpc.RequestFullInfo then begin
-      if i < 0 then
-        sl.Add('downloadDir');
-    end
-    else
-      if i >= 0 then
-        sl.Delete(i);
+    // A move made from another client must invalidate the folder filter too.
+    if sl.IndexOf('downloadDir') < 0 then sl.Add('downloadDir');
 
-    SetLength(ExtraFields, sl.Count);
-    for i:=0 to sl.Count - 1 do
-      ExtraFields[i]:=sl[i];
+    // Keep counters, paths, status, labels and errors authoritative on every poll.
+    // Reconcile all trackers every sixth poll or sooner at long intervals.
+    Slim:=FAdaptiveTrackerRefresh and (FRpc.RPCVersion >= 16) and FPreviousTable and
+      (FPrevious <> nil) and not FullInfo and (FLastTrackerPoll <> 0) and
+      (FSlimPolls < 5) and (GetTickCount64 - FLastTrackerPoll < 30000);
+    FApplied:=False;
+    // Identical slim bytes say nothing about the selected torrent's tracker.
+    if Slim then FCache.Previous:='';
+    args:=RequestList(not Slim);
+    if Slim and (args <> nil) and (args.Arrays['torrents'].Count > 0) and
+       (args.Arrays['torrents'][0] is TJSONArray) then begin
+      // Some RPC proxies return a complete schema regardless of requested fields.
+      for i:=0 to args.Arrays['torrents'].Arrays[0].Count - 1 do
+        if args.Arrays['torrents'].Arrays[0].Strings[i] = 'trackerStats' then begin
+          Slim:=False;
+          FAdaptiveTrackerRefresh:=False;
+          break;
+        end;
+    end;
+    if Slim and (args <> nil) and not Terminated then begin
+      try
+        Merged:=MergeSlimList(args.Arrays['torrents']);
+      except
+        args.Free;
+        raise;
+      end;
+      if not Merged and not Terminated then begin
+        FreeAndNil(args);
+        Slim:=False;
+        args:=RequestList(True);
+      end;
+    end;
   finally
     sl.Free;
   end;
 
-  args:=FRpc.RequestInfo(0, ['id', 'name', 'status', 'errorString', 'announceResponse', 'recheckProgress',
-                            'sizeWhenDone', 'leftUntilDone', 'rateDownload', 'rateUpload', 'trackerStats',
-                            'metadataPercentComplete'], ExtraFields);
   try
-    if (args <> nil) and not Terminated then begin
-      FRpc.RequestFullInfo:=False;
-      ResultData:=args.Arrays['torrents'];
+    if ((args <> nil) or FCache.Repeated) and not Terminated then begin
+      if not Merged then FDelta:=Default(TTorrentDelta);
+      if FCache.Repeated then begin
+        ResultData:=FPrevious.Arrays['torrents'];
+        FDelta.Rebuild:=FullInfo;
+        SetLength(FDelta.Dirty, ResultData.Count);
+      end
+      else if FCache.IsTable then begin
+        // The worker exclusively owns the normalized rows between GUI calls.
+        if not Merged and FPreviousTable and (FPrevious <> nil) and not FullInfo then
+          Merged:=MergeTorrentTable(FPrevious.Arrays['torrents'], args.Arrays['torrents'], FDelta);
+        if Merged then
+          ResultData:=FPrevious.Arrays['torrents']
+        else begin
+          RawTable:=args;
+          args:=nil; // TranslateTableToObjects consumes the original even on error.
+          args:=TranslateTableToObjects(RawTable);
+          ResultData:=args.Arrays['torrents'];
+          FDelta.Rebuild:=True;
+        end;
+      end
+      else begin
+        ResultData:=args.Arrays['torrents'];
+        if FullInfo or (FPrevious = nil) or FPreviousTable then
+          FDelta.Rebuild:=True
+        else
+          FDelta:=CompareResponses(FPrevious.Arrays['torrents'], TJSONArray(ResultData));
+      end;
       SynchronizeStarted:=TimingStart;
       Synchronize(@DoFillTorrentsList);
       TimingLog(Format('Synchronize DoFillTorrentsList wait: %d ms', [TimingElapsed(SynchronizeStarted)]));
       TimingLog(Format('RPC torrent-get: %d ms; Torrent count: %d',
         [TimingElapsed(Started), ResultData.Count]));
+      // Only advance the baseline after the GUI consumed the response.
+      if FApplied then begin
+        if Slim then Inc(FSlimPolls)
+        else begin
+          FLastTrackerPoll:=GetTickCount64;
+          FSlimPolls:=0;
+        end;
+      end;
+      if FApplied and not FCache.Repeated then begin
+        FCache.Previous:=FCache.Candidate;
+        if not Merged then begin
+          FPrevious.Free;
+          FPrevious:=args;
+          args:=nil;
+        end;
+        FPreviousTable:=FCache.IsTable;
+      end;
       Result:=True;
     end;
   finally
+    // A busy grid may decline the in-place update. Never compare the next
+    // poll against rows that the UI has not accepted.
+    if Merged and not FApplied then begin
+      FreeAndNil(FPrevious);
+      FPreviousTable:=False;
+      FCache.Previous:='';
+    end;
+    FCache.Candidate:='';
+    if FullInfo and not FApplied then begin
+      FRpc.Lock;
+      try
+        FRpc.FRequestFullInfo:=True;
+      finally
+        FRpc.Unlock;
+      end;
+    end;
     args.Free;
   end;
 end;
@@ -614,15 +1030,18 @@ end;
 constructor TRpc.Create;
 begin
   inherited;
+  FCommands:=TList.Create;
   FMainThreadId:=GetCurrentThreadId;
   FLock:=TCriticalSection.Create;
   HttpLock:=TCriticalSection.Create;
-  RefreshNow:=[];
+  FRefreshNow:=[];
   CreateHttp;
 end;
 
 destructor TRpc.Destroy;
 begin
+  Disconnect;
+  FCommands.Free;
   Http.Free;
   HttpLock.Free;
   FLock.Free;
@@ -717,7 +1136,16 @@ begin
   end;
 end;
 
-function TRpc.SendRequest(req: TJSONObject; ReturnArguments: boolean; ATimeOut: integer): TJSONObject;
+function TRpc.SendRequest(req: TJSONObject; ReturnArguments: boolean; ATimeOut: integer;
+  Cache: PListCache; CommandError: PString): TJSONObject;
+
+  // A command rejection belongs to its caller, not the polling connection.
+  procedure RequestError(const Msg: string);
+  begin
+    if CommandError <> nil then CommandError^:=Msg
+    else Status:=Msg;
+  end;
+
 var
   obj: TJSONData;
   res: TJSONObject;
@@ -729,7 +1157,7 @@ var
 begin
   if FRpcPath = '' then
     FRpcPath:=DefaultRpcPath;
-  Status:='';
+  RequestError('');
   Result:=nil;
   RetryCnt:=2;
   i:=0;
@@ -761,7 +1189,7 @@ begin
       if not r then begin
         if FMainThreadId <> GetCurrentThreadId then
           ReconnectAllowed:=True;
-        Status:=Http.Sock.LastErrorDesc;
+        RequestError(Http.Sock.LastErrorDesc);
         break;
       end
       else begin
@@ -776,7 +1204,7 @@ begin
             if i = RetryCnt then begin
               if FMainThreadId <> GetCurrentThreadId then
                 ReconnectAllowed:=True;
-              Status:='Session ID error.';
+              RequestError('Session ID error.');
             end;
             continue;
           end;
@@ -838,11 +1266,20 @@ begin
               else
                 s:=Format('HTTP error: %d', [Http.ResultCode]);
           end;
-          Status:=s;
+          RequestError(s);
           break;
         end;
         Http.Document.Position:=0;
+        if (Cache <> nil) and (Http.Document.Size > 0) then begin
+          SetString(Cache^.Candidate, PAnsiChar(Http.Document.Memory), Http.Document.Size);
+          if Cache^.Candidate = Cache^.Previous then begin
+            Cache^.Repeated:=True;
+            Http.Document.Clear;
+            break;
+          end;
+        end;
         jp:=CreateJsonParser(Http);
+        Http.Document.Clear;
         HttpLock.Leave;
         locked:=False;
         RequestStartTime:=0;
@@ -851,14 +1288,13 @@ begin
             ParseStarted:=TimingStart;
             obj:=jp.Parse;
             TimingLog(Format('RPC JSON parse: %d ms', [TimingElapsed(ParseStarted)]));
-            Http.Document.Clear;
           finally
             jp.Free;
           end;
         except
           on E: Exception do
             begin
-              Status:=e.Message;
+              RequestError(e.Message);
               break;
             end;
         end;
@@ -869,13 +1305,13 @@ begin
             if AnsiCompareText(s, 'success') <> 0 then begin
               if Trim(s) = '' then
                 s:='Unknown error.';
-              Status:=s;
+              RequestError(s);
             end
             else begin
               if ReturnArguments then begin
                 Result:=res.Objects['arguments'];
                 if Result = nil then
-                  Status:='Arguments object not found.'
+                  RequestError('Arguments object not found.')
                 else begin
 //                res.Extract(Result); // lazarus 1.2.6 ok
                   res.Extract(res.IndexOf(Result)); // fix Tample :) lazarus 1.4.0 and high!
@@ -890,7 +1326,7 @@ begin
             break;
           end
           else begin
-            Status:='Invalid server response.';
+            RequestError('Invalid server response.');
             break;
           end;
         finally
@@ -914,7 +1350,7 @@ begin
     Fields.Delete(idx);
 end;
 
-function TRpc.RequestInfo(TorrentId: integer; const Fields: array of const; const ExtraFields: array of string): TJSONObject;
+function TRpc.RequestInfo(TorrentId: integer; const Fields: array of const; const ExtraFields: array of string; Cache: PListCache): TJSONObject;
 var
   req, args: TJSONObject;
   _fields: TJSONArray;
@@ -948,10 +1384,12 @@ begin
       args.Add('format', 'table');
 
     req.Add('arguments', args);
-    if FRPCVersion >= 16 then
-      Result:=TranslateTableToObjects(SendRequest(req))
-    else
-      Result:=SendRequest(req);
+    Result:=SendRequest(req, True, -1, Cache);
+    // Only the polling cache consumes raw tables. All other callers expect objects.
+    if Cache <> nil then
+      Cache^.IsTable:=FRPCVersion >= 16
+    else if FRPCVersion >= 16 then
+      Result:=TranslateTableToObjects(Result);
   finally
     sl.Free;
     req.Free;
@@ -1004,7 +1442,7 @@ end;
 
 function TRpc.GetConnecting: boolean;
 begin
-  Result:=not FConnected and Assigned(RpcThread);
+  Result:=not FConnected and Assigned(RpcThread) and not RpcThread.Finished;
 end;
 
 function TRpc.GetInfoStatus: string;
@@ -1071,6 +1509,135 @@ begin
   FLock.Leave;
 end;
 
+procedure TRpc.SetCurTorrentId(Value: Cardinal);
+begin
+  Lock;
+  try
+    if Value = FCurTorrentId then exit;
+    FCurTorrentId:=Value;
+    Inc(FDetailGeneration);
+  finally
+    Unlock;
+  end;
+end;
+
+procedure TRpc.SetAdvInfo(Value: TAdvInfoType);
+begin
+  Lock;
+  try
+    if Value = FAdvInfo then exit;
+    FAdvInfo:=Value;
+    Inc(FDetailGeneration);
+  finally
+    Unlock;
+  end;
+end;
+
+function TRpc.CanEditFiles(TorrentId: Cardinal): Boolean;
+begin
+  Result:=Connected and (TorrentId <> 0) and (TorrentId = CurTorrentId) and
+    (AdvInfo = aiFiles) and (FFilesGeneration = FDetailGeneration);
+end;
+
+function TRpc.QueueCommand(Req: TJSONObject; const Caption: string; VerifyMove: Boolean): Boolean;
+var
+  Command: TRpcCommand;
+begin
+  // Called on the GUI thread. Snapshot the targets and arguments now.
+  Result:=Connected;
+  if not Result then begin
+    if Assigned(OnCommand) then OnCommand(Caption, sDisconnected, csFailed, FCommands.Count);
+    exit;
+  end;
+  Command:=TRpcCommand.Create;
+  try
+    Command.Request:=Req.Clone as TJSONObject;
+    Command.Caption:=Caption;
+    Command.Generation:=FConnectionGeneration;
+    Command.VerifyMove:=VerifyMove;
+    Lock;
+    try
+      FCommands.Add(Command);
+    finally
+      Unlock;
+    end;
+  except
+    Command.Free;
+    raise;
+  end;
+  if Assigned(OnCommand) then OnCommand(Caption, '', csQueued, FCommands.Count);
+end;
+
+procedure TRpc.Schedule(What: TRefreshType);
+begin
+  Lock;
+  try
+    FRefreshNow:=FRefreshNow + What;
+  finally
+    Unlock;
+  end;
+end;
+
+function TRpc.GetRefreshNow: TRefreshType;
+begin
+  Lock;
+  try
+    Result:=FRefreshNow;
+  finally
+    Unlock;
+  end;
+end;
+
+function TRpc.TakeRefresh(Kind: TRefreshTypes): Boolean;
+begin
+  Lock;
+  try
+    Result:=(Kind in FRefreshNow) and (FPeriodicRefreshSuspendCount = 0);
+    if Result then Exclude(FRefreshNow, Kind);
+  finally
+    Unlock;
+  end;
+end;
+
+procedure TRpc.RequestFullInfo;
+begin
+  Lock;
+  try
+    FRequestFullInfo:=True;
+    Include(FRefreshNow, rtTorrents);
+  finally
+    Unlock;
+  end;
+end;
+
+function TRpc.QueueFreeSpace(const Path: string; Callback: TSpaceCallback): QWord;
+begin
+  Lock;
+  try
+    Inc(FSpaceGeneration);
+    FSpacePath:=Path;
+    FSpaceCallback:=Callback;
+    FSpacePending:=True;
+    Result:=FSpaceGeneration;
+  finally
+    Unlock;
+  end;
+end;
+
+procedure TRpc.CancelFreeSpace(Generation: QWord);
+begin
+  Lock;
+  try
+    if Generation = FSpaceGeneration then begin
+      Inc(FSpaceGeneration);
+      FSpaceCallback:=nil;
+      FSpacePending:=False;
+    end;
+  finally
+    Unlock;
+  end;
+end;
+
 procedure TRpc.SuspendPeriodicRefresh;
 begin
   Lock;
@@ -1088,7 +1655,7 @@ begin
     if FPeriodicRefreshSuspendCount > 0 then
       Dec(FPeriodicRefreshSuspendCount);
     if FPeriodicRefreshSuspendCount = 0 then
-      Include(RefreshNow, rtTorrents);
+      Include(FRefreshNow, rtTorrents);
   finally
     Unlock;
   end;
@@ -1106,30 +1673,49 @@ end;
 
 procedure TRpc.Connect;
 begin
+  Inc(FConnectionGeneration);
+  Inc(FDetailGeneration);
   CurTorrentId:=0;
   XTorrentSession:='';
-  RequestFullInfo:=True;
+  FRequestFullInfo:=True;
   ReconnectAllowed:=False;
-  RefreshNow:=[];
+  FRefreshNow:=[];
   RpcThread:=TRpcThread.Create;
   with RpcThread do begin
-    FreeOnTerminate:=True;
+    FreeOnTerminate:=False;
     FRpc:=Self;
+    FAdaptiveTrackerRefresh:=Ini.ReadBool('Interface', 'AdaptiveTrackerRefresh', True);
     Suspended:=False;
   end;
 end;
 
 procedure TRpc.Disconnect;
+var
+  Command: TRpcCommand;
 begin
+  CancelFreeSpace(FSpaceGeneration);
   if Assigned(RpcThread) then begin
     RpcThread.Terminate;
-    while Assigned(RpcThread) do begin
-      Application.ProcessMessages;
+    Inc(FConnectionGeneration);
+    // Only the owner releases the worker. Service Synchronize callbacks
+    // without re-entering arbitrary GUI events during disconnect.
+    while not RpcThread.Finished do begin
       try
         Http.Sock.CloseSocket;
       except
       end;
-      Sleep(20);
+      CheckSynchronize(20);
+    end;
+    FreeAndNil(RpcThread);
+    Application.RemoveAsyncCalls(Self);
+  end;
+  while FCommands.Count > 0 do begin
+    Command:=TRpcCommand(FCommands[0]);
+    FCommands.Delete(0);
+    try
+      if Assigned(OnCommand) then OnCommand(Command.Caption, sDisconnected, csCancelled, FCommands.Count);
+    finally
+      Command.Free;
     end;
   end;
   Status:='';

@@ -92,8 +92,8 @@ type
   private
     FDiskSpaceCaption: string;
     FTree: TFilesTree;
-    FFreeSpaceRequest: TThread;
-    FFreeSpaceGeneration: Integer;
+    FFreeSpaceGeneration: QWord;
+    procedure ShowFreeSpace(const Path: string; Bytes: Double);
     procedure TreeStateChanged(Sender: TObject);
     procedure UpdateSize;
   public
@@ -123,10 +123,12 @@ type
     FFiles: TVarList;
     FTorrentId: integer;
     FLastFileCount: integer;
+    FSourceNames: array of UnicodeString;
     FCommonPathLen: integer;
     FHasDone: boolean;
     FHasPriority: boolean;
 
+    function PatchFiles(Files, Priorities, Wanted: TJSONArray): Boolean;
     procedure CollapseFolder(ARow: integer);
     procedure DoCellAttributes(Sender: TVarGrid; ACol, ARow, ADataCol: integer; AState: TGridDrawState; var CellAttribs: TCellAttributes);
     procedure DoCheckBoxClick(Sender: TVarGrid; ACol, ARow, ADataCol: integer);
@@ -187,68 +189,10 @@ implementation
 
 uses lclintf, lcltype, main, variants, Utils, rpc, lclproc;
 
-type
-  TFreeSpaceRequest = class(TThread)
-  private
-    FForm: TAddTorrentForm;
-    FPath: string;
-    FGeneration: Integer;
-    FFreeSpace: Double;
-    procedure ApplyResult;
-  protected
-    procedure Execute; override;
-  public
-    constructor Create(AForm: TAddTorrentForm; const APath: string;
-      AGeneration: Integer);
-  end;
-
-var
-  ActiveAddTorrentForms: TList;
-
-constructor TFreeSpaceRequest.Create(AForm: TAddTorrentForm; const APath: string;
-  AGeneration: Integer);
+procedure TAddTorrentForm.ShowFreeSpace(const Path: string; Bytes: Double);
 begin
-  inherited Create(True);
-  FreeOnTerminate:=False;
-  FForm:=AForm;
-  FPath:=APath;
-  FGeneration:=AGeneration;
-  Start;
-end;
-
-procedure TFreeSpaceRequest.Execute;
-var
-  Request, RequestArguments, Response: TJSONObject;
-begin
-  FFreeSpace:=-1;
-  Request:=TJSONObject.Create;
-  Response:=nil;
-  try
-    Request.Add('method', 'free-space');
-    RequestArguments:=TJSONObject.Create;
-    RequestArguments.Add('path', UTF8Decode(FPath));
-    Request.Add('arguments', RequestArguments);
-    Response:=RpcObj.SendRequest(Request);
-    if Response <> nil then
-      FFreeSpace:=Response.Floats['size-bytes'];
-    RpcObj.Status:='';
-  except
-    FFreeSpace:=-1;
-  end;
-  Response.Free;
-  Request.Free;
-  TThread.Queue(nil, @ApplyResult);
-end;
-
-procedure TFreeSpaceRequest.ApplyResult;
-begin
-  if ActiveAddTorrentForms.IndexOf(FForm) >= 0 then
-    if (FForm.FFreeSpaceRequest = Self) and
-      (FForm.FFreeSpaceGeneration = FGeneration) then begin
-      FForm.txDiskSpace.Caption:=FForm.FDiskSpaceCaption + ' ' + GetHumanSize(FFreeSpace);
-      FForm.FFreeSpaceRequest:=nil;
-    end;
-  Free;
+  if Path = cbDestFolder.Text then
+    txDiskSpace.Caption:=FDiskSpaceCaption + ' ' + GetHumanSize(Bytes);
 end;
 
 const
@@ -307,6 +251,63 @@ begin
   end;
 end;
 
+// Row order can change with sorting. The file ID is the original array index.
+function TFilesTree.PatchFiles(Files, Priorities, Wanted: TJSONArray): Boolean;
+var
+  I, Id, Priority: Integer;
+  Changed, Resort, RowChanged: Boolean;
+  Size, Done, Progress: Double;
+  State: TCheckBoxState;
+begin
+  Result:=False;
+  if (Length(FSourceNames) <> Files.Count) or (FFiles.Count < Files.Count) then exit;
+  // A rename can change the tree even when the file count is unchanged.
+  for I:=0 to Files.Count - 1 do
+    if FSourceNames[I] <> Files.Objects[I].Strings['name'] then exit;
+
+  Changed:=False;
+  Resort:=False;
+  for I:=0 to FFiles.Count - 1 do begin
+    if IsFolder(I) then continue;
+    Id:=FFiles[idxFileId, I];
+    if (Id < 0) or (Id >= Files.Count) then exit;
+    Size:=Files.Objects[Id].Floats['length'];
+    if Size <> Double(FFiles[idxFileSize, I]) then exit;
+    Done:=Files.Objects[Id].Floats['bytesCompleted'];
+    RowChanged:=Done <> Double(FFiles[idxFileDone, I]);
+    if RowChanged then begin
+      if Size = 0 then Progress:=100
+      else Progress:=Int(Done * 1000 / Size) / 10;
+      FFiles.ItemPtrs[idxFileDone, I]^:=Done;
+      FFiles.ItemPtrs[idxFileProgress, I]^:=Progress;
+      if FGrid.SortColumn in [idxFileProgress, idxFileDone] then Resort:=True;
+    end;
+    if FHasPriority then begin
+      if Wanted.Integers[Id] = 0 then begin
+        State:=cbUnchecked;
+        Priority:=TR_PRI_SKIP;
+      end
+      else begin
+        State:=cbChecked;
+        Priority:=Priorities.Integers[Id];
+      end;
+      if (FFiles[idxFilePriority, I] <> Priority) or (Checked[I] <> State) then begin
+        FFiles.ItemPtrs[idxFilePriority, I]^:=Priority;
+        IntSetChecked(I, State);
+        RowChanged:=True;
+        if FGrid.SortColumn = idxFilePriority then Resort:=True;
+      end;
+    end;
+    if RowChanged then begin
+      Changed:=True;
+      if not Resort then FGrid.RefreshDataRow(I);
+    end;
+  end;
+  if Changed and HasFolders and not IsPlain then UpdateSummary;
+  if Resort then FGrid.Sort;
+  Result:=True;
+end;
+
 procedure TFilesTree.FillTree(ATorrentId: integer; files, priorities, wanted: TJSONArray);
 
   procedure _AddFolders(list: TVarList; const path: string; var idx: integer; cnt, level: integer);
@@ -353,31 +354,27 @@ procedure TFilesTree.FillTree(ATorrentId: integer; files, priorities, wanted: TJ
 
 var
   i, row: integer;
-  FullRefresh: boolean;
   f: TJSONObject;
   s, ss, path: string;
   ff: double;
 begin
   if files = nil then begin
-    FGrid.Items.Clear;
+    Clear;
     exit;
   end;
   FHasDone:=FGrid.Columns.Count > idxFileDone;
-  FHasPriority:=FHasDone and (priorities <> nil) and (wanted <> nil);
-  FullRefresh:=(FTorrentId <> ATorrentId) or (FLastFileCount <> files.Count);
+  FHasPriority:=FHasDone and (priorities <> nil) and (wanted <> nil) and
+    (priorities.Count = files.Count) and (wanted.Count = files.Count);
+  if FHasDone and (FTorrentId = ATorrentId) and (FLastFileCount = files.Count) and
+    (files.Count > 0) and PatchFiles(files, priorities, wanted) then exit;
   FLastFileCount:=files.Count;
   FTorrentId:=ATorrentId;
+  SetLength(FSourceNames, files.Count);
   FIsPlain:=FGrid.SortColumn <> idxFileName;
   FFiles.BeginUpdate;
   try
     FFiles.OnCompareVarRows:=nil;
-    if FullRefresh then
-      FFiles.Clear
-    else begin
-      for i:=0 to FFiles.Count - 1 do
-        SetRowOption(i, roTag, False);
-      FFiles.Sort(idxFileId);
-    end;
+    FFiles.Clear;
 
     // Detecting top level folder to be removed
     FCommonPathLen:=0;
@@ -393,16 +390,9 @@ begin
     FHasFolders:=False;
     for i:=0 to files.Count - 1 do begin
       f:=files.Objects[i];
-      if FullRefresh then begin
-        row:=i;
-        FFiles[idxFileLevel, row]:=0;
-      end
-      else
-        if not FFiles.Find(idxFileId, i, row) then begin
-          FFiles.InsertRow(row);
-          FFiles[idxFileLevel, row]:=0;
-        end;
-      SetRowOption(row, roTag, True);
+      FSourceNames[i]:=f.Strings['name'];
+      row:=i;
+      FFiles[idxFileLevel, row]:=0;
       FFiles[idxFileId, row]:=i;
 
       s:=UTF8Encode(f.Strings['name']);
@@ -440,16 +430,7 @@ begin
       end;
     end;
 
-    if not FullRefresh then begin
-      i:=0;
-      while i < FFiles.Count do
-        if not IsFolder(i) and not LongBool(FFiles.RowOptions[i] and roTag) then
-          FFiles.Delete(i)
-        else
-          Inc(i);
-    end;
-
-    if HasFolders and FullRefresh then begin
+    if HasFolders then begin
       FFiles.Sort(idxFileFullPath);
       i:=0;
       _AddFolders(FFiles, path, i, FFiles.Count, 0);
@@ -457,7 +438,7 @@ begin
 
     FFiles.OnCompareVarRows:=@DoCompareVarRows;
     FGrid.Sort;
-    if FullRefresh and (FFiles.Count > 0) then begin
+    if FFiles.Count > 0 then begin
       FGrid.Row:=0;
       if HasFolders then begin
         i:=FFiles.RowCnt + FGrid.FixedRows;
@@ -600,6 +581,7 @@ end;
 
 procedure TFilesTree.Clear;
 begin
+  FSourceNames:=nil;
   FLastFileCount:=0;
   FTorrentId:=0;
   FFiles.Clear;
@@ -847,7 +829,9 @@ begin
   if ARow < 0 then exit;
   with CellAttribs do begin
     if not (gdSelected in AState) and (integer(Sender.Items[idxFileIndex, ARow]) and 1 = 1) then
-      Sender.Canvas.Brush.Color:=FAlterColor;
+      if Assigned(MainForm) and (Sender = MainForm.lvFiles) then
+      Sender.Canvas.Brush.Color:=Sender.AlternateColor
+    else Sender.Canvas.Brush.Color:=FAlterColor;
     if Text = '' then exit;
     case ADataCol of
       0:
@@ -1101,7 +1085,12 @@ begin
     pFD             := cbDestFolder.Items.Objects[i] as FolderData;
     edExtension.Text:= pFD.Ext;
   end;
-  DiskSpaceTimer.Enabled:=True;
+  if RpcObj.RPCVersion >= 15 then begin
+    RpcObj.CancelFreeSpace(FFreeSpaceGeneration);
+    txDiskSpace.Caption:=FDiskSpaceCaption + ' ...';
+    DiskSpaceTimer.Enabled:=False;
+    DiskSpaceTimer.Enabled:=True;
+  end;
 end;
 
 procedure TAddTorrentForm.cbStartTorrentChange(Sender: TObject);
@@ -1140,12 +1129,8 @@ begin
   DiskSpaceTimer.Enabled:=False;
   if RpcObj.RPCVersion < 15 then
     exit;
-  if FFreeSpaceRequest <> nil then
-    exit;
-  Inc(FFreeSpaceGeneration);
-  txDiskSpace.Caption:=FDiskSpaceCaption + ' Checking...';
-  FFreeSpaceRequest:=TFreeSpaceRequest.Create(Self, cbDestFolder.Text,
-    FFreeSpaceGeneration);
+  txDiskSpace.Caption:=FDiskSpaceCaption + ' ...';
+  FFreeSpaceGeneration:=RpcObj.QueueFreeSpace(cbDestFolder.Text, @ShowFreeSpace);
   TimingLog(Format('Add dialog free-space request queued: %d ms', [TimingElapsed(Started)]));
 end;
 
@@ -1307,7 +1292,6 @@ end;
 
 procedure TAddTorrentForm.FormCreate(Sender: TObject);
 begin
-  ActiveAddTorrentForms.Add(Self);
   OrigCaption:=Caption;
   FDiskSpaceCaption:=txDiskSpace.Caption;
   lvFiles.Items.ExtraColumns:=FilesExtraColumns;
@@ -1336,16 +1320,13 @@ end;
 
 destructor TAddTorrentForm.Destroy;
 begin
-  ActiveAddTorrentForms.Remove(Self);
+  if (FFreeSpaceGeneration <> 0) and Assigned(RpcObj) then
+    RpcObj.CancelFreeSpace(FFreeSpaceGeneration);
   inherited Destroy;
 end;
 
 initialization
-  ActiveAddTorrentForms:=TList.Create;
   {$I addtorrent.lrs}
-
-finalization
-  ActiveAddTorrentForms.Free;
 
 end.
 

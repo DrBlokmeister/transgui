@@ -15,7 +15,7 @@ implementation
 
 {$ifdef TRANSGUI_TIMING}
 uses
-  LCLProc;
+  LazLogger;
 {$endif}
 
 function TimingStart: QWord;
