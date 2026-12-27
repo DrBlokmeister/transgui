@@ -1,6 +1,11 @@
 # Responsiveness analysis
 
-## Scope
+The section below records the original July measurements. For the December
+Windows builds and the current test commands see [Windows beta](windows-beta.md).
+The original synchronous free-space lookup and unconditional grid rebuild have
+since been replaced. The current CLI baseline also requests `downloadDir`.
+
+## July baseline scope
 
 This first pass adds measurement only. It does not change polling, JSON ownership,
 or grid-update behaviour.

@@ -3,7 +3,17 @@
 This workflow keeps stable releases dependable while allowing beta testers to
 use new features early.
 
-## Branches
+## Windows beta 9
+
+Builds b2 through b8 were local test builds. This fork publishes b9 as a
+Windows pre-release tagged `v5.19.0-beta.9` on `codex/responsive-rpc-refresh`.
+The release includes the portable ZIP, a source snapshot and SHA-256 checksums.
+See [Windows beta](windows-beta.md) for reproduction and validation.
+
+The beta code stays off the stable branch. The integration branch and release
+automation below are proposals for subsequent releases.
+
+## Proposed branches
 
 Use three branch types:
 
@@ -17,12 +27,6 @@ Create feature branches from `develop`, not from `master`. Keep each pull reques
 small and target `develop`. After the beta has been tested, open one release pull
 request from `develop` to `master`.
 
-The current `codex/responsive-rpc-refresh` branch is a feature branch. Its
-changes should be reviewed and merged into `develop` before the first 5.19 beta.
-The planned multi-select sidebar work should be developed separately, for example
-on `feature/sidebar-multiselect`, then merged into `develop` only when its tests
-and manual checks are ready.
-
 ## Version and tag policy
 
 Use a single next-version line for each beta:
@@ -31,6 +35,9 @@ Use a single next-version line for each beta:
 | --- | --- | --- |
 | First 5.19 beta | `5.19.0b1` | `v5.19.0-beta.1` |
 | Second 5.19 beta | `5.19.0b2` | `v5.19.0-beta.2` |
+| Third 5.19 beta | `5.19.0b3` | `v5.19.0-beta.3` |
+| Fourth 5.19 beta | `5.19.0b4` | `v5.19.0-beta.4` |
+| Windows beta 9 | `5.19.0b9` | `v5.19.0-beta.9` |
 | Stable 5.19 release | `5.19.0` | `v5.19.0` |
 
 For every version bump, update these together:
@@ -54,11 +61,6 @@ beta number and tag.
 5. Build the Lazarus project before requesting review.
 6. Open a pull request into `develop`. Describe user impact, tests run, skipped
    checks, and any manual scenario that still needs validation.
-
-Keep the sidebar multi-select work separate from the responsiveness changes. It
-affects filtering and selection semantics, so it should have its own tests and
-manual test checklist: repeated selection, Ctrl/Shift selection, clearing
-selection, persistence across refreshes, and interaction with search and groups.
 
 ## Beta release checklist
 
@@ -92,17 +94,3 @@ to:
 
 Do not add the release automation until the branch policy is agreed, because it
 changes how tags become public releases.
-
-## Suggested first 5.19 beta scope
-
-Include the responsiveness work already on `codex/responsive-rpc-refresh`:
-
-- timing diagnostics and RPC benchmark;
-- unchanged-refresh skipping;
-- add-dialog periodic-refresh suspension;
-- asynchronous free-space lookup;
-- snapshot-comparison tests.
-
-Keep the full incremental-grid rewrite and sidebar multi-select out of the first
-beta unless they are complete and manually tested. A smaller beta is easier to
-diagnose and safer for users with large torrent collections.

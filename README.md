@@ -1,8 +1,16 @@
 # Transmission Remote GUI
 
-[![CI](https://github.com/transmission-remote-gui/transgui/actions/workflows/ci.yml/badge.svg)](https://github.com/transmission-remote-gui/transgui/actions/workflows/ci.yml)
+**[Windows beta 9 for this fork](https://github.com/DrBlokmeister/transgui/releases/tag/v5.19.0-beta.9)**
+includes local search, saved views, tracker health and transfer history.
+Select **View > Appearance > Classic layout** to switch back.
+See the [Windows beta guide](docs/windows-beta.md) for setup and testing.
 
-![Screenshot](http://i.imgur.com/XBbF4Vh.png)
+This fork of Transmission Remote GUI was vibe coded and written using OpenAI Codex.
+It builds on the work of the [original TransGUI contributors](https://github.com/transmission-remote-gui/transgui).
+
+[![Upstream CI](https://github.com/transmission-remote-gui/transgui/actions/workflows/ci.yml/badge.svg)](https://github.com/transmission-remote-gui/transgui/actions/workflows/ci.yml)
+
+![Original TransGUI interface](https://i.imgur.com/XBbF4Vh.png)
 
 <!-- START doctoc generated TOC please keep comment here to allow auto update -->
 <!-- DON'T EDIT THIS SECTION, INSTEAD RE-RUN doctoc TO UPDATE -->
@@ -46,7 +54,7 @@ Features:
 
 ## Installation
 
-The installers are listed on the GitHub [Releases](https://github.com/transmission-remote-gui/transgui/releases/latest) page, and the installation instructions for different platform are listed as below :arrow_down:
+For this fork, use the [portable Windows beta](#windows). The [upstream releases](https://github.com/transmission-remote-gui/transgui/releases/latest) include other installation options.
 
 ### Linux
 
@@ -76,9 +84,11 @@ Build the program by yourself.
 
 #### Portable zip tarball (recommended)
 
-- Zip tarball release is much more small than the installer one, which can save you some bandwidth, disk space and time, just simply download and extract the zip tarball to wherever you want, directly execute `transgui.exe` or add shortcut for it.
+1. Download [TransGUI-5.19.0b9-win32.zip](https://github.com/DrBlokmeister/transgui/releases/download/v5.19.0-beta.9/TransGUI-5.19.0b9-win32.zip) and check it against the [SHA-256 checksums](https://github.com/DrBlokmeister/transgui/releases/download/v5.19.0-beta.9/TransGUI-5.19.0b9-SHA256SUMS.txt).
+2. Extract the complete ZIP to a new writable folder and keep `transgui.ini` beside `transgui.exe`.
+3. Run `transgui.exe` and set up your connection. The portable profile starts empty. Once connected, it controls the same torrents as any other client on that daemon.
 
-**Note**: The first time you use this program, you may need to install some additional dependencies (if you need SSL/TLS enabled), including [Visual C++ Redistributable Package](https://www.microsoft.com/download/details.aspx?id=40784)([Direct link](https://download.microsoft.com/download/0/5/6/056dcda9-d667-4e27-8001-8a0c6971d6b1/vcredist_x86.exe)) and [OpenSSL libs](https://wiki.openssl.org/index.php/Binaries)([Direct link](https://slproweb.com/products/Win32OpenSSL.html)), this only needs to be done once.
+This fork's Windows beta is unsigned and includes the project's Win32 SSL libraries. The installer and package manager instructions below describe upstream builds.
 
 #### Installer
 
@@ -120,6 +130,8 @@ If the program finds the transgui.ini file in the same folder as the binary file
 
 ## Fixed hotkeys
 
+- <kbd>Ctrl</kbd> + <kbd>F</kbd> focuses local search.
+- <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> saves the current view.
 - <kbd>Alt</kbd> + <kbd>1</kbd> : All Torrents
 - <kbd>Alt</kbd> + <kbd>2</kbd> : Downloading
 - <kbd>Alt</kbd> + <kbd>3</kbd> : Completed
