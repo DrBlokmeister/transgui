@@ -1,5 +1,17 @@
 # Transmission Remote GUI
 
+**[Download the Windows beta for this fork](https://github.com/DrBlokmeister/transgui/releases/tag/v5.19.0-beta.9)**
+
+Beta 9 adds local search, saved views, tracker health and transfer history.
+Choose **View > Appearance > Classic layout** to restore the original layout.
+The [beta guide](https://github.com/DrBlokmeister/transgui/blob/v5.19.0-beta.9/docs/windows-beta.md)
+covers portable setup, keyboard shortcuts and benchmarks.
+
+This fork of Transmission Remote GUI was vibe coded and written using OpenAI Codex.
+It builds on the work of the [original TransGUI contributors](https://github.com/transmission-remote-gui/transgui).
+The beta source is on the [development branch](https://github.com/DrBlokmeister/transgui/tree/codex/responsive-rpc-refresh).
+The installation instructions below cover the upstream releases.
+
 [![CI](https://github.com/transmission-remote-gui/transgui/actions/workflows/ci.yml/badge.svg)](https://github.com/transmission-remote-gui/transgui/actions/workflows/ci.yml)
 
 ![Screenshot](http://i.imgur.com/XBbF4Vh.png)
