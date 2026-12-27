@@ -369,7 +369,9 @@ end;
 
 function TVarGrid.GetRowSelected(RowIndex: integer): boolean;
 begin
-  Result:=LongBool(FItems.RowOptions[RowIndex] and roSelected);
+  // TVarList.GetRow grows the list on access, even for an empty selection.
+  Result:=(RowIndex >= 0) and (RowIndex < FItems.Count) and
+    LongBool(FItems.RowOptions[RowIndex] and roSelected);
 end;
 
 function TVarGrid.GetRowVisible(RowIndex: integer): boolean;
@@ -395,6 +397,7 @@ procedure TVarGrid.SetRowSelected(RowIndex: integer; const AValue: boolean);
 var
   i, j: integer;
 begin
+  if (RowIndex < 0) or (RowIndex >= FItems.Count) then exit;
   i:=FItems.RowOptions[RowIndex];
   if AValue then begin
     j:=i or roSelected;
@@ -406,6 +409,7 @@ begin
     if j <> i then
       Dec(FSelCount);
   end;
+  if j = i then exit;
   FItems.RowOptions[RowIndex]:=j;
   InvalidateRow(RowIndex + FixedRows);
   if FSelCount <= 1 then
@@ -470,9 +474,10 @@ var
   dir: integer;
   sel: boolean;
 begin
-  if OldRow = NewRow then
+  if (OldRow = NewRow) or (OldRow < 0) or (NewRow < 0) or
+    (OldRow >= FItems.Count) or (NewRow >= FItems.Count) then
     exit;
-  if FAnchor = -1 then
+  if (FAnchor < 0) or (FAnchor >= FItems.Count) then
     FAnchor:=OldRow;
   dir:=Sign(NewRow - OldRow);
   if Sign(FAnchor - OldRow) <> Sign(FAnchor - NewRow) then
@@ -482,7 +487,10 @@ begin
     end;
   sel:=Abs(FAnchor - OldRow) < Abs(FAnchor - NewRow);
   while OldRow <> NewRow do begin
-    RowSelected[OldRow]:=sel;
+    // A folded sidebar section must not silently add invisible filter keys.
+    // The Files tree has its own recursive selection semantics.
+    if not Assigned(OnGroupHeader) or RowVisible[OldRow] then
+      RowSelected[OldRow]:=sel;
     Inc(OldRow, dir);
   end;
   RowSelected[NewRow]:=True;
@@ -761,7 +769,8 @@ begin
   end;
   inherited PrepareCanvas(aCol, aRow, aState);
   if (RowPadding > 0) and (gdSelected in aState) and not (gdFixed in aState) then begin
-    Canvas.Font.Color:=Font.Color;
+    if SelectedColor = clHighlight then Canvas.Font.Color:=clHighlightText
+    else Canvas.Font.Color:=Font.Color;
     Canvas.Brush.Color:=SelectedColor;
   end;
   with Canvas do
@@ -793,6 +802,9 @@ begin
   pt:=MouseToCell(Point(X,Y));
   if Assigned(OnGroupHeader) and (Button = mbLeft) and (pt.y >= FixedRows) and
     (pt.y - FixedRows < FItems.Count) and VarIsNull(FItems[0, pt.y - FixedRows]) then begin
+    // TControl otherwise sends a second Click on button-up, which would
+    // reset an active saved view just for opening or closing a section.
+    ControlState:=ControlState - [csClicked];
     OnGroupHeader(Self, pt.x, pt.y - FixedRows, 0);
     exit;
   end;
@@ -880,7 +892,7 @@ end;
 
 procedure TVarGrid.KeyDown(var Key: Word; Shift: TShiftState);
 var
-  r, k: integer;
+  r, k, PreviousCount: integer;
   ca: TCellAttributes;
 begin
   if EditorMode then begin
@@ -893,6 +905,12 @@ begin
 
   r:=Row;
   k:=Key;
+  PreviousCount:=FSelCount;
+
+  if FItems.Count = 0 then begin
+    inherited KeyDown(Key, Shift);
+    exit;
+  end;
 
   if (Shift = []) and ( (k = VK_SPACE) or (k = VK_LEFT) or (k = VK_RIGHT) or (k = VK_ADD) or (k = VK_SUBTRACT) ) then begin
     SetupCell(FixedCols, inherited Row, [], ca);
@@ -937,6 +955,8 @@ begin
           FAnchor:=-1;
         end;
   end;
+  // LCL signals the cursor move before the custom multi-selection changes.
+  if (PreviousCount <> FSelCount) and Assigned(OnClick) then Click;
   if (Key = VK_RETURN) and (Shift = []) and Assigned(OnDblClick) then
     OnDblClick(Self);
 end;
@@ -1282,8 +1302,10 @@ procedure TVarGrid.SelectAll;
 var
   i: integer;
 begin
+  if SelCount = FItems.Count then exit;
   for i:=0 to FItems.Count - 1 do
     RowSelected[i]:=True;
+  if Assigned(OnClick) then Click;
 end;
 
 procedure TVarGrid.RefreshDataRow(Index: Integer);

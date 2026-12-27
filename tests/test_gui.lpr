@@ -299,6 +299,7 @@ begin
     MainForm.edSearch.Clear;
     WriteLn('PASS tracker failure, deduplication and recovery');
     ExerciseSmartViews;
+    ExerciseTrackerDetails;
     ExerciseLargeList(Rows);
     MainForm.edSearch.Text:='ratio:>6';
     Check(G.Items.Count = 0, 'ratio threshold initial');
@@ -365,11 +366,29 @@ begin
     Apply;
     I:=G.Items.IndexOf(idxTorrentId, 3);
     Check(G.Items[idxDone, I] = 50, 'recheck progress stale');
+    Next.Objects[2].Arrays['trackerStats'].Objects[0].Strings['announce']:='https://user:pw@bt3.example.invalid?key=private';
     Next.Objects[2].Strings['downloadDir']:='/data/new';
+    Next.Objects[2].Arrays['labels'].Strings[0]:='label, one';
+    Apply;
+    MainForm.edSearch.Text:='label:one';
+    Check(G.Items.Count = 0, 'a label containing a comma was split');
+    Next.Objects[2].Arrays['labels'].Strings[0]:='label';
+    Next.Objects[2].Arrays['labels'].Add('one');
+    Apply;
+    Check(G.Items.Count = 1, 'structured label query was stale');
+    MainForm.edSearch.Clear;
+    Next.Objects[2].Arrays['labels'].Delete(1);
+    Next.Objects[2].Arrays['labels'].Strings[0]:='label, one';
+    Apply;
+    for I:=StatusFiltersCount to Filters.Items.Count-1 do
+      if not VarIsNull(Filters.Items[0, I]) then
+        Check(Filters.Items[-1, I] <> 'one', 'sidebar label stayed after a merge');
+    WriteLn('PASS label split and merge with identical visible text');
     Next.Objects[2].Arrays['labels'].Strings[0]:='label,one';
     Apply;
     I:=G.Items.IndexOf(idxTorrentId, 3);
     Check(G.Items[idxPath, I] = '/data/new', 'path stale');
+    Check(G.Items[idxTracker, I] = 'example.invalid', 'tracker column exposed more than the host');
     Check(G.Items[idxLabels, I] = 'label,one', 'label stale');
     for I:=StatusFiltersCount to Filters.Items.Count - 1 do
       if not VarIsNull(Filters.Items[0, I]) and (Filters.Items[-1, I] = 'label,one') then begin

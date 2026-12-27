@@ -47,7 +47,7 @@ uses
 
 const
   AppName = 'Transmission Remote GUI';
-  AppVersion = '5.19.0b8';
+  AppVersion = '5.19.0b9';
 
 resourcestring
   sInProgress = '%s in progress (%d pending)';
@@ -801,6 +801,7 @@ type
     procedure DeleteDirs(CB: TComboBox; maxdel : Integer);
     procedure SetRefreshInterval;
     procedure AddTracker(EditMode: boolean);
+    function TrackerStillPresent(TrackerID: Integer; const Original: WideString): Boolean;
     procedure UpdateConnections;
     procedure DoConnectToHost(Sender: TObject);
     procedure FillSpeedsMenu;
@@ -832,7 +833,7 @@ type
     function SetFilePriority(TorrentId: integer; const Files: array of integer; const APriority: string): boolean;
     function SetCurrentFilePriority(const APriority: string): boolean;
     procedure SetTorrentPriority(APriority: integer);
-    procedure ClearDetailsInfo(Skip: TAdvInfoType = aiNone);
+    procedure ClearDetailsInfo;
     function SelectRemoteFolder(const CurFolder, DialogTitle: string): string;
     procedure ConnectionSettingsChanged(const ActiveConnection: string; ForceReconnect: boolean);
     procedure StatusBarSizes;
@@ -2015,14 +2016,29 @@ begin
     Clipboard.AsText:='"' + FFilesTree.GetFullPath(lvFiles.Row) + '"';
 end;
 
+function TMainForm.TrackerStillPresent(TrackerID: Integer; const Original: WideString): Boolean;
+var
+  I: Integer;
+begin
+  I:=lvTrackers.Items.IndexOf(idxTrackerID, TrackerID);
+  Result:=(I >= 0) and (WideString(lvTrackers.Items[idxTrackersListName, I]) = Original);
+end;
+
 procedure TMainForm.acDelTrackerExecute(Sender: TObject);
 var
   req, args: TJSONObject;
   id, torid: integer;
+  Generation: QWord;
+  Original: WideString;
 begin
+  if (lvTrackers.Items.Count = 0) or (RpcObj.CurTorrentId = 0) then exit;
+  Generation:=RpcObj.ConnectionGeneration;
   id:=lvTrackers.Items[idxTrackerID, lvTrackers.Row];
   torid:=RpcObj.CurTorrentId;
-  if MessageDlg('', Format(SRemoveTracker, [UTF8Encode(widestring(lvTrackers.Items[idxTrackersListName, lvTrackers.Row]))]), mtConfirmation, mbYesNo, 0, mbNo) <> mrYes then exit;
+  Original:=lvTrackers.Items[idxTrackersListName, lvTrackers.Row];
+  if MessageDlg('', Format(SRemoveTracker, [UTF8Encode(Original)]), mtConfirmation, mbYesNo, 0, mbNo) <> mrYes then exit;
+  if (Generation <> RpcObj.ConnectionGeneration) or (torid <> RpcObj.CurTorrentId) or
+     not RpcObj.Connected or not TrackerStillPresent(id, Original) then exit;
   AppBusy;
   Self.Update;
   req:=TJSONObject.Create;
@@ -3953,7 +3969,9 @@ var
   TorrentIds: variant;
   s: string;
   trlist, sl: TStringList;
+  Generation: QWord;
 begin
+  Generation:=RpcObj.ConnectionGeneration;
   gTorrentsClick(nil);
   id:=RpcObj.CurTorrentId;
   if id = 0 then exit;
@@ -4062,6 +4080,7 @@ begin
     cbSeedRatioClick(nil);
     AppNormal;
     if ShowModal = mrOk then begin
+      if (Generation <> RpcObj.ConnectionGeneration) or not RpcObj.Connected then exit;
       AppBusy;
       Self.Update;
       req:=TJSONObject.Create;
@@ -4487,7 +4506,8 @@ begin
     UpdateAppearanceCount;
   end;
 
-  ClearDetailsInfo(GetPageInfoType(PageInfo.ActivePage));
+  // The old file and tracker rows must not be actionable for a new ID.
+  ClearDetailsInfo;
 
   TorrentsListTimer.Enabled:=False;
   TorrentsListTimer.Enabled:=True;
@@ -5305,7 +5325,7 @@ begin
   tbConnect.Caption := Format(SConnectTo,['Transmission']);
 end;
 
-procedure TMainForm.ClearDetailsInfo(Skip: TAdvInfoType);
+procedure TMainForm.ClearDetailsInfo;
 
   procedure ClearChildren(AParent: TPanel);
   var
@@ -5326,30 +5346,18 @@ procedure TMainForm.ClearDetailsInfo(Skip: TAdvInfoType);
 var
   i, t: integer;
 begin
-  if RpcObj.CurTorrentId = 0 then begin
-    Skip:=aiNone;
-    t:=0;
-  end
-  else
-    t:=1;
+  t:=Ord(RpcObj.CurTorrentId <> 0);
   FDetailsWaitStart:=0;
-  if Skip <> aiFiles then begin
-    FFiles.Clear;
-    tabFiles.Caption:=FFilesCapt;
-  end;
-  if Skip <> aiPeers then
-    lvPeers.Items.Clear;
-  if Skip <> aiTrackers then
-    lvTrackers.Items.Clear;
-  if Skip <> aiGeneral then begin
-    ClearChildren(panGeneralInfo);
-    ClearChildren(panTransfer);
-    ProcessPieces('', 0, 0);
-    txDownProgress.AutoSize:=False;
-    txDownProgress.Caption:='';
-
-    txMagnetLink.Text := '';
-  end;
+  FFilesTree.Clear;
+  tabFiles.Caption:=FFilesCapt;
+  lvPeers.Items.Clear;
+  lvTrackers.Items.Clear;
+  ClearChildren(panGeneralInfo);
+  ClearChildren(panTransfer);
+  ProcessPieces('', 0, 0);
+  txDownProgress.AutoSize:=False;
+  txDownProgress.Caption:='';
+  txMagnetLink.Text:='';
   for i:=0 to PageInfo.PageCount - 1 do
     if PageInfo.Pages[i] <> FHistory then PageInfo.Pages[i].Tag:=t;
 end;
@@ -5553,7 +5561,7 @@ end;
 
 procedure TMainForm.LoadColumns(LV: TVarGrid; const AName: string; FullInfo: boolean);
 var
-  i, j, ColId: integer;
+  i, j, ColId, Saved: integer;
 begin
   LV.Columns.BeginUpdate;
   try
@@ -5564,18 +5572,23 @@ begin
         with LV.Columns[j] do
           if ID - 1 = ColId then begin
             if FullInfo then begin
-              Index:=Ini.ReadInteger(AName, Format('Index%d', [i]), Index);
+              Saved:=Ini.ReadInteger(AName, Format('Index%d', [i]), Index);
+              if (Saved >= 0) and (Saved < LV.Columns.Count) then Index:=Saved;
               Visible:=Ini.ReadBool(AName, Format('Visible%d', [i]), Visible);
             end;
-            Width:=Ini.ReadInteger(AName, Format('Width%d', [i]), Width);
+            Saved:=Ini.ReadInteger(AName, Format('Width%d', [i]), Width);
+            if (Saved > 0) and (Saved <= High(SmallInt)) then Width:=Saved;
             break;
           end;
     end;
   finally
     LV.Columns.EndUpdate;
   end;
-  LV.SortColumn:=Ini.ReadInteger(AName, 'SortColumn', LV.SortColumn);
-  LV.SortOrder:=TSortOrder(Ini.ReadInteger(AName, 'SortOrder', integer(LV.SortOrder)));
+  Saved:=Ini.ReadInteger(AName, 'SortColumn', LV.SortColumn);
+  if (Saved >= -1) and (Saved < LV.Columns.Count) then LV.SortColumn:=Saved;
+  Saved:=Ini.ReadInteger(AName, 'SortOrder', integer(LV.SortOrder));
+  if (Saved >= Ord(Low(TSortOrder))) and (Saved <= Ord(High(TSortOrder))) then
+    LV.SortOrder:=TSortOrder(Saved);
 end;
 
 
@@ -6041,7 +6054,7 @@ var
   Focus: TGroupKey;
   Selection, Restored: TTorrentFilter;
   UpSpeed, DownSpeed: Int64;
-  DownCnt, SeedCnt, CompletedCnt, ActiveCnt, StoppedCnt, ErrorCnt, WaitingCnt: integer;
+  DownCnt, SeedCnt, CompletedCnt, ActiveCnt, InactiveCnt, StoppedCnt, ErrorCnt, WaitingCnt: integer;
   IsActive: boolean;
   Paths, Labels: TStringList;
   v: variant;
@@ -6050,7 +6063,8 @@ var
   RowsAdded, RowsRemoved: integer;
   FullModel, RebuildGrid, WasActive, TransferOnly: Boolean;
   ModelStarted: QWord;
-  OldStatus, OldImage, OldPath, OldLabels, OldTracker, OldName: Variant;
+  OldStatus, OldImage, OldPath, OldTracker, OldName: Variant;
+  LabelsChanged: Boolean;
 begin
   Result:=False;
   RowsAdded:=0;
@@ -6142,10 +6156,12 @@ begin
   end;
   CompletedCnt:=0;
   ActiveCnt:=0;
+  InactiveCnt:=0;
   StoppedCnt:=0;
   ErrorCnt:=0;
   WaitingCnt:=0;
 
+  LabelsChanged:=False;
   if FullModel then
     for i:=0 to FTorrents.Count - 1 do
       FTorrents[idxTag, i]:=0;
@@ -6188,7 +6204,8 @@ begin
         OldImage:=FTorrents[idxStateImg, row];
         OldTracker:=FTorrents[idxTracker, row];
         OldPath:=FTorrents[idxPath, row];
-        OldLabels:=FTorrents[idxLabels, row];
+        // One label containing a comma can look identical to two separate labels.
+        LabelsChanged:=not SameLabels(FSearchRows[i].Labels, t.Find('labels'));
         OldName:=FTorrents[idxName, row];
       end;
       FTorrents[idxTorrentId, row]:=id;
@@ -6345,28 +6362,13 @@ begin
         GetTorrentValue(idxSeedsTotal, 'seeders', vtInteger);
         GetTorrentValue(idxLeechersTotal, 'leechers', vtInteger);
       end;
-      if RpcObj.RPCVersion >= 7 then begin
-        if t.Arrays['trackerStats'].Count > 0 then
-          s:=t.Arrays['trackerStats'].Objects[0].Strings['announce']
-        else
-          s:=sNoTracker;
-      end
-      else
-        if FieldExists[idxTracker] then
-          s:=UTF8Encode(t.Arrays['trackers'].Objects[0].Strings['announce'])
-        else begin
-          s:='';
-          if VarIsEmpty(FTorrents[idxTracker, row]) then
-            RpcObj.RequestFullInfo;
-        end;
-
-      if s <> '' then begin
-        j:=Pos('://', s);
-        if j > 0 then
-          s:=Copy(s, j + 3, MaxInt);
-        j:=Pos('/', s);
-        if j > 0 then
-          s:=Copy(s, 1, j - 1);
+      if (RpcObj.RPCVersion >= 7) or FieldExists[idxTracker] then begin
+        if RpcObj.RPCVersion >= 7 then a:=t.Arrays['trackerStats']
+        else a:=t.Arrays['trackers'];
+        s:='';
+        if a.Count > 0 then s:=TrackerHost(a.Objects[0].Get('announce', ''));
+        if s = '' then s:=sNoTracker;
+        // Keep the established sidebar grouping for bt.example and bt1.example.
         j:=Pos('.', s);
         if j > 0 then begin
           ss:=Copy(s, 1, j - 1);
@@ -6376,11 +6378,10 @@ begin
             if (Length(ss) = 3) and (AnsiCompareText(Copy(ss, 1, 2), 'bt') = 0) and (ss[3] in ['1'..'9']) then
               System.Delete(s, 1, 4);
         end;
-        j:=Pos(':', s);
-        if j > 0 then
-          System.Delete(s, j, MaxInt);
         FTorrents[idxTracker, row]:=UTF8Decode(s);
-      end;
+      end
+      else if VarIsEmpty(FTorrents[idxTracker, row]) then
+        RpcObj.RequestFullInfo;
 
       if FieldExists[idxPath] then
         FTorrents[idxPath, row]:=UTF8Decode(ExcludeTrailingPathDelimiter(UTF8Encode(t.Strings['downloadDir'])))
@@ -6427,7 +6428,7 @@ begin
         CellChanged(OldImage, FTorrents[idxStateImg, row]) or
         CellChanged(OldTracker, FTorrents[idxTracker, row]) or
         CellChanged(OldPath, FTorrents[idxPath, row]) or
-        CellChanged(OldLabels, FTorrents[idxLabels, row]) or
+        LabelsChanged or
         ((edSearch.Text <> '') and CellChanged(OldName, FTorrents[idxName, row]))));
   end;
 
@@ -6480,6 +6481,7 @@ begin
           inc(WaitingCnt);
 
         StateImg:=FTorrents[idxStateImg, i];
+        if not IsActive and not (StateImg in [imgStopped, imgDone]) then Inc(InactiveCnt);
         if StateImg in [imgStopped, imgDone] then
           Inc(StoppedCnt)
         else
@@ -6519,7 +6521,7 @@ begin
         lvFilter.Items[0, 1]:=UTF8Decode(Format('%s (%d)', [SDownloading, DownCnt]));
         lvFilter.Items[0, 2]:=UTF8Decode(Format('%s (%d)', [SCompleted, CompletedCnt]));
         lvFilter.Items[0, 3]:=UTF8Decode(Format('%s (%d)', [SActive, ActiveCnt]));
-        lvFilter.Items[0, 4]:=UTF8Decode(Format('%s (%d)', [SInactive, FTorrents.Count - ActiveCnt - StoppedCnt]));
+        lvFilter.Items[0, 4]:=UTF8Decode(Format('%s (%d)', [SInactive, InactiveCnt]));
         lvFilter.Items[0, 5]:=UTF8Decode(Format('%s (%d)', [sStopped, StoppedCnt]));
         lvFilter.Items[0, 6]:=UTF8Decode(Format('%s (%d)', [sErrorState, ErrorCnt]));
         lvFilter.Items[0, 7]:=UTF8Decode(Format('%s (%d)', [sWaiting, WaitingCnt]));
@@ -7151,7 +7153,7 @@ end;
 
 procedure TMainForm.FillTrackersList(TrackersData: TJSONObject);
 var
-  i, tidx, row: integer;
+  i, tidx, row, StatIndex: integer;
   id: integer;
   d: TJSONData;
   t: TJSONObject;
@@ -7197,16 +7199,26 @@ begin
         lvTrackers.Items.InsertRow(row);
       lvTrackers.Items[idxTrackerID, row]:=id;
       lvTrackers.Items[idxTrackersListName, row]:=t.Strings['announce'];
-      if NoInfo then begin
-        lvTrackers.Items[idxTrackersListStatus, row]:=NULL;
-        lvTrackers.Items[idxTrackersListSeeds, row]:=NULL;
-        f:=0;
-      end
+      lvTrackers.Items[idxTrackersListStatus, row]:=NULL;
+      lvTrackers.Items[idxTrackersListSeeds, row]:=NULL;
+      lvTrackers.Items[idxTrackersListUpdateIn, row]:=NULL;
+      if NoInfo then
+        f:=0
       else
         if TrackerStats <> nil then begin
           f:=0;
-          if i < TrackerStats.Count then
-            with TrackerStats.Objects[i] do begin
+          // Older RPC versions omit tracker IDs. Prefer the actual ID when
+          // supplied, since the daemon may return the arrays in different orders.
+          StatIndex:=i;
+          if (t.IndexOfName('id') >= 0) and (TrackerStats.Count > 0) and
+             (TrackerStats.Objects[0].IndexOfName('id') >= 0) and
+             ((i >= TrackerStats.Count) or (TrackerStats.Objects[i].Get('id', -1) <> id)) then begin
+            StatIndex:=0;
+            while (StatIndex < TrackerStats.Count) and
+              (TrackerStats.Objects[StatIndex].Get('id', -1) <> id) do Inc(StatIndex);
+          end;
+          if StatIndex < TrackerStats.Count then
+            with TrackerStats.Objects[StatIndex] do begin
               s:='';
               if integer(Integers['announceState']) in [2, 3] then
                 s:=sTrackerUpdating
@@ -8078,7 +8090,11 @@ procedure TMainForm.AddTracker(EditMode: boolean);
 var
   req, args: TJSONObject;
   id, torid: integer;
+  Generation: QWord;
+  Original: WideString;
 begin
+  if (RpcObj.CurTorrentId = 0) or (EditMode and (lvTrackers.Items.Count = 0)) then exit;
+  Generation:=RpcObj.ConnectionGeneration;
   AppBusy;
   with TAddTrackerForm.Create(Self) do
   try
@@ -8086,11 +8102,14 @@ begin
     torid:=RpcObj.CurTorrentId;
     if EditMode then begin
       Caption:=STrackerProps;
-      edTracker.Text:=UTF8Encode(widestring(lvTrackers.Items[idxTrackersListName, lvTrackers.Row]));
+      Original:=lvTrackers.Items[idxTrackersListName, lvTrackers.Row];
+      edTracker.Text:=UTF8Encode(Original);
       id:=lvTrackers.Items[idxTrackerID, lvTrackers.Row];
     end;
     AppNormal;
     if ShowModal = mrOk then begin
+      if (Generation <> RpcObj.ConnectionGeneration) or (torid <> RpcObj.CurTorrentId) or
+         not RpcObj.Connected or (EditMode and not TrackerStillPresent(id, Original)) then exit;
       AppBusy;
       Self.Update;
       req:=TJSONObject.Create;

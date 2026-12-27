@@ -3,7 +3,7 @@ program TestSmartViews;
 {$mode objfpc}{$H+}
 
 uses
-  Classes, SysUtils, fpjson, LazUTF8, SearchCache, SmartViews, TorrentFilter;
+  Classes, SysUtils, IniFiles, fpjson, LazUTF8, SearchCache, SmartViews, TorrentFilter;
 
 procedure Check(OK: Boolean; const Msg: string);
 begin
@@ -35,6 +35,9 @@ begin
   Data.LastActive:=AsOf - 31 * 86400;
   Data.Path:='/data/Archive';
   Data.Status:=[stComplete, stSeeding];
+  Check(TrackerHost('https://user:pw@tracker.invalid:80/token') = 'tracker.invalid', 'host with user information');
+  Check(TrackerHost('https://tracker.invalid?private=value') = 'tracker.invalid', 'tracker query');
+  Check(TrackerHost('udp://[2001:db8::1]:8080/announce') = '[2001:db8::1]', 'IPv6 authority');
   Expect('Sample file', True);
   Expect('Sample 2026', False);
   Expect('label:none', False);
@@ -64,6 +67,13 @@ begin
     Expect('label:"with spaces" name:"file 2026"', True);
     Expect('label:label,one', True);
     Expect('label:label', False);
+    Row.Labels.Clear;
+    Row.Labels.Add('one, two');
+    Expect('label:one', False);
+    Check(Query.Dynamic, 'A label-only query must recheck changed structured labels');
+    Row.Labels.Strings[0]:='one';
+    Row.Labels.Add('two');
+    Check(MatchSearch(Query, Row, Data), 'Identically rendered labels must match by value');
     Row.Trackers.Add(TJSONObject.Create(['announce', 'http://user:pw@tracker.invalid:80/token',
       'hasAnnounced', False, 'lastAnnounceSucceeded', False]));
     Expect('health:pending', True);
@@ -104,9 +114,13 @@ begin
 end;
 
 procedure TestViews;
+const
+  SharedSection = 'SavedViews.Office.1';
 var
   Keys, Loaded: TSmartKeyList;
   Text: string;
+  Settings: TMemIniFile;
+  IDs: TStringList;
 begin
   SetLength(Keys, 2);
   Keys[0].Kind:=gkLabel;
@@ -119,7 +133,25 @@ begin
     (Text = 'label:"one two"'), 'Saved view round trip');
   Check(not DecodeView('["", [0, "9"]]', Text, Loaded), 'Invalid status accepted');
   Check(not DecodeView('["", [4, "x"]]', Text, Loaded), 'Invalid group accepted');
+  Check(not DecodeView('["", [1.2, "x"]]', Text, Loaded), 'Fractional group rounded');
+  Check(not DecodeView('["", [4294967297, "x"]]', Text, Loaded), 'Large group narrowed');
   Check(not DecodeView('bad data', Text, Loaded), 'Invalid view accepted');
+  Settings:=TMemIniFile.Create('');
+  IDs:=TStringList.Create;
+  try
+    Settings.WriteString(SharedSection, 'Filters', '["status:active"]');
+    Settings.WriteInteger(SharedSection, 'Width0', 330);
+    Settings.WriteString(SharedSection, '3', 'Other connection');
+    ReadViewIDs(Settings, SharedSection, IDs);
+    Check((IDs.Count = 1) and (IDs[0] = '3'), 'Layout fields seen as view names');
+    DeleteViewLayout(Settings, SharedSection);
+    Check((Settings.ReadString(SharedSection, '3', '') = 'Other connection') and
+      not Settings.ValueExists(SharedSection, 'Filters') and
+      not Settings.ValueExists(SharedSection, 'Width0'), 'Deleting a view damaged another connection');
+  finally
+    IDs.Free;
+    Settings.Free;
+  end;
 end;
 
 procedure TestLabels;

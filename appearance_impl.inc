@@ -105,8 +105,16 @@ begin
   SaveAppearance;
   if Sender = FClassic then begin
     if not ModernView then begin
-      if HSplitter.Visible then FClassicSidebar:=HSplitter.GetSplitterPosition;
-      if VSplitter.Visible then FClassicDetails:=VSplitter.GetSplitterPosition;
+      // Closing while modern only saves modern geometry. Remember edits
+      // made in Classic before leaving it, including across a restart.
+      if HSplitter.Visible and (HSplitter.GetSplitterPosition <> FClassicSidebar) then begin
+        FClassicSidebar:=HSplitter.GetSplitterPosition;
+        Ini.WriteInteger('MainForm', 'HSplitter', FClassicSidebar);
+      end;
+      if VSplitter.Visible and (VSplitter.GetSplitterPosition <> FClassicDetails) then begin
+        FClassicDetails:=VSplitter.GetSplitterPosition;
+        Ini.WriteInteger('MainForm', 'VSplitter', FClassicDetails);
+      end;
       FClassicButtonSize:=MainToolBar.ButtonHeight;
       FClassicToolbarImages:=MainToolBar.Images;
       FClassicBigToolbar:=acBigToolbar.Checked;
@@ -285,7 +293,9 @@ begin
         Sidebar:=Ini.ReadInteger(ViewSection, 'SidebarWidth', ScaleInt(176));
         panFilter.Width:=EnsureRange(Sidebar, ScaleInt(60), Max(ScaleInt(60), ClientWidth div 2));
         HSplitter.Left:=panFilter.Width;
-      end;
+      end
+      else if not panFilter.Visible then
+        panFilter.Width:=EnsureRange(FClassicSidebar, HSplitter.MinSize, Max(HSplitter.MinSize, ClientWidth-80));
       if SideInspector then begin
         Extent:=Ini.ReadInteger(ViewSection, 'SideWidth', ScaleInt(385));
         PageInfo.Align:=alRight;
@@ -296,18 +306,27 @@ begin
       end
       else begin
         PageInfo.Align:=alBottom;
-        Extent:=Ini.ReadInteger(ViewSection, 'DetailsHeight', ScaleInt(230));
-        PageInfo.Height:=EnsureRange(Extent, 60, Max(60, ClientHeight-ScaleInt(145)));
-        PageInfo.Top:=ClientHeight-PageInfo.Height-Ord(StatusBar.Visible)*StatusBar.Height;
         VSplitter.Align:=alBottom;
+        if Modern then begin
+          Extent:=Ini.ReadInteger(ViewSection, 'DetailsHeight', ScaleInt(230));
+          PageInfo.Height:=EnsureRange(Extent, 60, Max(60, ClientHeight-ScaleInt(145)));
+        end
+        else begin
+          // SetSplitterPosition cannot find hidden controls. Set the pane
+          // itself so F12 after a layout change restores its Classic height.
+          Extent:=ClientHeight-Ord(StatusBar.Visible)*StatusBar.Height-VSplitter.Height;
+          PageInfo.Height:=EnsureRange(Extent-FClassicDetails, VSplitter.MinSize,
+            Max(VSplitter.MinSize, Extent-panTop.Constraints.MinHeight));
+        end;
+        PageInfo.Top:=ClientHeight-PageInfo.Height-Ord(StatusBar.Visible)*StatusBar.Height;
         VSplitter.Top:=PageInfo.Top-VSplitter.Height;
       end;
     finally
       EnableAlign;
     end;
     if not Modern then begin
-      VSplitter.SetSplitterPosition(FClassicDetails);
-      HSplitter.SetSplitterPosition(FClassicSidebar);
+      if VSplitter.Visible then VSplitter.SetSplitterPosition(FClassicDetails);
+      if HSplitter.Visible then HSplitter.SetSplitterPosition(FClassicSidebar);
     end;
     FFilterStrip.SidebarWidth:=Ord(panFilter.Visible)*panFilter.Width;
     ArrangeInspector;
@@ -376,17 +395,18 @@ procedure TMainForm.SynchronizeAppearance;
 var
   Chips: TFilterChips;
   I, N: Integer;
-  Chosen, VisibleRow, WasRestoring: Boolean;
+  Chosen, VisibleRow, WasRestoring, UpdatingRows: Boolean;
   Count: string;
 begin
   if (FFilterStrip = nil) or (csDestroying in ComponentState) then exit;
+  if not ModernView and not FApplyingAppearance then exit;
   UpdateAppearanceCount;
   WasRestoring:=FRestoringFilters;
   FRestoringFilters:=True;
-  lvFilter.BeginUpdate;
+  UpdatingRows:=False;
   try
     N:=0;
-    SetLength(Chips, lvFilter.SelCount+2);
+    SetLength(Chips, lvFilter.SelCount + Length(FSmartKeys) + 2);
     if edSearch.Text <> '' then begin
       Chips[N].Text:=edSearch.Text;
       Chips[N].Row:=-1;
@@ -396,7 +416,7 @@ begin
       VisibleRow:=True;
       if not VarIsNull(lvFilter.Items[0,I]) then begin
         Chosen:=lvFilter.RowSelected[I] or ((lvFilter.SelCount = 0) and (lvFilter.Row = I));
-        if Chosen then begin
+        if Chosen and (Length(FSmartKeys) = 0) then begin
           SplitFilterCaption(UTF8Encode(WideString(lvFilter.Items[0,I])), Chips[N].Text, Count);
           Chips[N].Row:=I;
           Inc(N);
@@ -405,12 +425,30 @@ begin
         if ModernView and (I >= StatusFiltersCount) and not Chosen then
           VisibleRow:=not (TGroupKind(Integer(lvFilter.Items[-2,I])) in FCollapsed);
       end;
-      if lvFilter.RowVisible[I] <> VisibleRow then lvFilter.RowVisible[I]:=VisibleRow;
+      if lvFilter.RowVisible[I] <> VisibleRow then begin
+        // EndUpdate triggers a full ItemsChanged, including selection scans.
+        // A search edit usually changes no sidebar rows at all.
+        if not UpdatingRows then begin
+          lvFilter.BeginUpdate;
+          UpdatingRows:=True;
+        end;
+        lvFilter.RowVisible[I]:=VisibleRow;
+      end;
+    end;
+    // A saved label, folder or tracker can be absent from the current group
+    // list and still restrict results. Give every such key a removable chip.
+    for I:=0 to High(FSmartKeys) do begin
+      if FSmartKeys[I].Kind = gkStatus then
+        SplitFilterCaption(UTF8Encode(WideString(lvFilter.Items[0,StrToInt(FSmartKeys[I].Value)])),
+          Chips[N].Text, Count)
+      else Chips[N].Text:=FSmartKeys[I].Value;
+      Chips[N].Row:=-2-I;
+      Inc(N);
     end;
     SetLength(Chips, N);
     FFilterStrip.SetChips(Chips);
   finally
-    lvFilter.EndUpdate;
+    if UpdatingRows then lvFilter.EndUpdate;
     FRestoringFilters:=WasRestoring;
   end;
 end;
@@ -423,18 +461,36 @@ begin
   K:=KeyAt(ARow+1).Kind;
   if K in FCollapsed then Exclude(FCollapsed,K) else Include(FCollapsed,K);
   SynchronizeAppearance;
+  Sender.RefreshDataRow(ARow);
 end;
 
 procedure TMainForm.RemoveFilterChip(ARow: Integer);
 var
   I, Target: Integer;
+  Selection: TTorrentFilter;
 begin
   if ARow = -1 then begin
     edSearch.Clear;
     exit;
   end;
-  if (ARow <= fltAll) or (ARow >= lvFilter.Items.Count) then exit;
-  ClearSmartFilters;
+  if ARow < -1 then begin
+    // Removing one saved key must leave any missing keys restrictive.
+    I:=-2-ARow;
+    if I > High(FSmartKeys) then exit;
+    Delete(FSmartKeys, I, 1);
+    Selection:=TTorrentFilter.Create;
+    FRestoringFilters:=True;
+    try
+      ApplySmartFilters(Selection);
+      RestoreFilters(Selection, KeyAt(fltAll));
+    finally
+      FRestoringFilters:=False;
+      Selection.Free;
+    end;
+    ApplyLocalFilters;
+    exit;
+  end;
+  if (ARow <= fltAll) or (ARow >= lvFilter.Items.Count) or (Length(FSmartKeys) > 0) then exit;
   FRestoringFilters:=True;
   try
     lvFilter.RowSelected[ARow]:=False;
@@ -464,7 +520,7 @@ var
   Pad, Mid, Image, W: Integer;
   Selected: Boolean;
   Title, Count: string;
-  Ink: TColor;
+  Ink, CountInk: TColor;
 begin
   if (ARow < 0) or (ARow >= lvFilter.Items.Count) then exit;
   C:=lvFilter.Canvas;
@@ -497,12 +553,17 @@ begin
     exit;
   end;
   Selected:=lvFilter.RowSelected[ARow] or ((lvFilter.SelCount=0) and (lvFilter.Row=ARow));
+  CountInk:=FPalette.Muted;
   if Selected then begin
     C.Brush.Color:=FPalette.Selection;
     C.FillRect(R);
     C.Brush.Color:=FPalette.Accent;
     C.FillRect(R.Left, R.Top, R.Left+Max(2, Pad div 2), R.Bottom);
     Ink:=FPalette.Accent;
+    if FPalette.Selection = clHighlight then begin
+      Ink:=clHighlightText;
+      CountInk:=clHighlightText;
+    end;
   end
   else Ink:=FPalette.Ink;
   SplitFilterCaption(UTF8Encode(WideString(lvFilter.Items[0,ARow])), Title, Count);
@@ -512,7 +573,7 @@ begin
   Inc(R.Left, Pad*3+FViewIcons.Width);
   Dec(R.Right, Pad*2);
   W:=C.TextWidth(Count)+2*Pad;
-  DrawViewText(C, R, Count, FPalette.Muted, taRightJustify);
+  DrawViewText(C, R, Count, CountInk, taRightJustify);
   Dec(R.Right,W);
   DrawViewText(C, R, Title, Ink);
 end;

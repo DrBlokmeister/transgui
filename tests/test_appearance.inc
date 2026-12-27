@@ -17,24 +17,30 @@ begin
   end;
 end;
 
+type
+  TSelectionProbeGrid = class(TVarGrid);
+  TChipProbe = class(TCustomControl);
+
 procedure ExerciseAppearance(Rows: TJSONArray);
 var
   G: TTestGrid;
   Classic, Side, Roomy, PinName: TMenuItem;
-  Current, OriginalHeight, I: Integer;
+  Current, OriginalHeight, ClassicHeight, I: Integer;
   LightColor: TColor;
   Strip: TControl;
   Info: TJSONObject;
+  Key: Word;
+  SavedKeys: TSmartKeyList;
 
-  procedure ClickPinned(Index: Integer);
+  procedure ClickPinned(Index: Integer; Keys: PtrInt = 0);
   var
     R: TRect;
     XY: PtrInt;
   begin
     R:=G.CellRect(0, Index+G.FixedRows);
     XY:=(R.Left+15) or ((R.Top+5) shl 16);
-    G.Perform(LM_LBUTTONDOWN, MK_LBUTTON, XY);
-    G.Perform(LM_LBUTTONUP, 0, XY);
+    G.Perform(LM_LBUTTONDOWN, MK_LBUTTON or Keys, XY);
+    G.Perform(LM_LBUTTONUP, Keys, XY);
     Check((G.Row = Index) and (RpcObj.CurTorrentId = G.Items[idxTorrentId, Index]),
       'pinned mouse selection and details');
   end;
@@ -70,7 +76,14 @@ begin
   Check((G.LeftCol >= 1) and (G.Items[idxTorrentId, G.Row] = Current), 'scroll and pin');
   I:=G.Row;
   if I = 0 then ClickPinned(1) else ClickPinned(0);
+  ClickPinned(0);
+  ClickPinned(1, MK_CONTROL);
+  Check((G.SelCount = 2) and G.RowSelected[0] and G.RowSelected[1], 'pinned Ctrl selection');
+  ClickPinned(0);
+  ClickPinned(2, MK_SHIFT);
+  Check((G.SelCount = 3) and G.RowSelected[1] and G.RowSelected[2], 'pinned Shift range');
   ClickPinned(I);
+  Check(G.SelCount = 0, 'pinned single click retained prior selection');
   Info:=Rows.Objects[Current-1].Clone as TJSONObject;
   try
     Info.Add('pieces','//8AAA==');
@@ -99,6 +112,12 @@ begin
     (G.Items.Count = 10) and (G.Items[idxTorrentId, G.Row] = Current) and
     Ini.ReadBool('Appearance','Classic',False), 'classic restoration');
   CapturePreview('classic');
+  ClassicHeight:=MainForm.PageInfo.Height;
+  MainForm.acInfoPane.Execute;
+  Classic.Click;
+  Classic.Click;
+  MainForm.acInfoPane.Execute;
+  Check(MainForm.PageInfo.Height = ClassicHeight, 'hidden Classic details lost their height');
   Classic.Click;
   Check(Side.Checked and (G.FixedCols = 1) and not Ini.ReadBool('Appearance','Classic',True),
     'modern restoration');
@@ -107,6 +126,12 @@ begin
   MainForm.ClearDetailsInfo;
   MainForm.acInfoPane.Execute;
   TMenuItem(MainForm.FindComponent('miSystemTheme')).Click;
+  MainForm.edSearch.Text:='no-such-torrent-in-synthetic-fixture';
+  Check(G.Items.Count = 0, 'empty selection fixture');
+  Key:=VK_SPACE;
+  TSelectionProbeGrid(G).KeyDown(Key, [ssCtrl]);
+  Check((G.Items.Count = 0) and (G.SelCount = 0) and not G.RowSelected[0],
+    'Ctrl+Space created a row in empty results');
   MainForm.edSearch.Clear;
   for I:=StatusFiltersCount to MainForm.lvFilter.Items.Count - 2 do
     if VarIsNull(MainForm.lvFilter.Items[0, I]) and not VarIsNull(MainForm.lvFilter.Items[0, I+1]) then begin
@@ -116,6 +141,25 @@ begin
       Check(MainForm.lvFilter.RowVisible[I+1], 'group did not expand');
       break;
     end;
+  SetLength(SavedKeys, 2);
+  SavedKeys[0].Kind:=gkStatus;
+  SavedKeys[0].Value:=IntToStr(fltDown);
+  SavedKeys[1].Kind:=gkLabel;
+  SavedKeys[1].Value:='absent';
+  Ini.WriteString('SavedViews.Benchmark','23','Chip test');
+  Ini.WriteString('SavedViews.Benchmark.23','Filters', EncodeView('', SavedKeys));
+  MainForm.miView.Click;
+  MainForm.miView.Find(svSavedViews).Find('Chip test').Click;
+  Check(G.Items.Count = 0, 'missing label fixture');
+  Strip.Repaint;
+  Key:=VK_SPACE;
+  TChipProbe(Strip).KeyDown(Key, []);
+  Check((MainForm.lvFilter.Row = fltAll) and (G.Items.Count = 0),
+    'removing status also removed a missing label');
+  Strip.Repaint;
+  Key:=VK_SPACE;
+  TChipProbe(Strip).KeyDown(Key, []);
+  Check(G.Items.Count = Rows.Count, 'missing saved filter had no removable chip');
   WriteLn('PASS layout preference, palette, inspector, pin, density, groups and Classic');
   Flush(Output);
 end;

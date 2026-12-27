@@ -65,12 +65,25 @@ var
   function CurrentSelection: Boolean;
   var
     J, RowIndex: Integer;
+    SelectedIDs: Variant;
+    Selected: array of Boolean;
     Tags: TJSONArray;
   begin
     Result:=False;
     if not RpcObj.Connected or (Generation <> RpcObj.ConnectionGeneration) then exit;
+    // A poll can change filter membership or focus while either dialog is
+    // open. Check the actual selection again, independent of grid sort order.
+    SelectedIDs:=GetSelectedTorrents;
+    if not VarIsArray(SelectedIDs) or (VarArrayHighBound(SelectedIDs, 1) + 1 <> Rows.Count) then exit;
+    SetLength(Selected, FTorrents.Count);
+    for J:=0 to Rows.Count - 1 do begin
+      if not FTorrents.Find(idxTorrentId, SelectedIDs[J], RowIndex) then exit;
+      Selected[RowIndex]:=True;
+    end;
     for J:=0 to Rows.Count - 1 do begin
       if not FTorrents.Find(idxTorrentId, Rows.Objects[J].Integers['id'], RowIndex) then exit;
+      if not Selected[RowIndex] or
+        (UTF8Encode(WideString(FTorrents[idxName, RowIndex])) <> Rows.Objects[J].Strings['name']) then exit;
       Tags:=SearchRow(RowIndex).Labels;
       if (Tags = nil) or (Tags.AsJSON <> Rows.Objects[J].Arrays['labels'].AsJSON) then exit;
     end;

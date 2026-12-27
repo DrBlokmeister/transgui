@@ -1,3 +1,13 @@
+5.19.0b9 (Dec 27, 2026)
+ - This fork of Transmission Remote GUI was vibe coded and written using OpenAI Codex.
+ - Keep label filters accurate and recheck the selected torrents before bulk edits.
+ - Preserve saved views across connections and show removable filters for missing groups.
+ - Correct keyboard and pinned selection, hidden Classic pane sizing and activity log scrolling.
+ - Match reordered tracker results by ID and limit sidebar tracker names to hosts.
+ - Clear stale file and tracker rows on selection changes and reject incomplete file details.
+ - Ignore invalid saved column positions and sort options.
+ - Avoid duplicate polls on empty libraries and recover from incomplete tracker replies.
+
 5.19.0b8 (Dec 26, 2026)
  - Refresh changing transfers and selected tracker details frequently, with regular full reconciliation.
  - Show session and per-torrent speed history, activity and tracker diagnostics.

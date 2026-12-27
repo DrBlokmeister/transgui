@@ -74,6 +74,15 @@ begin
     Check(RpcObj.CanEditFiles(7) and not RpcObj.CanEditFiles(6), 'incorrect file target');
     RpcObj.AdvInfo:=aiNone;
     Check(not RpcObj.CanEditFiles(7), 'file edit allowed on another tab');
+    RpcObj.CurTorrentId:=8;
+    RpcObj.AdvInfo:=aiFiles;
+    RpcObj.Schedule([rtDetails]);
+    Deadline:=GetTickCount64 + 3000;
+    while ((not FileExists(Home + 'partial-files')) or (MainForm.lvFiles.Items.Count > 0)) and
+      (GetTickCount64 < Deadline) do Pump(20);
+    Check(FileExists(Home + 'partial-files') and (MainForm.lvFiles.Items.Count = 0) and
+      not RpcObj.CanEditFiles(8), 'partial file response enabled editing');
+    WriteLn('PASS incomplete file replies cannot enable file actions');
     Generation:=RpcObj.ConnectionGeneration;
     MainForm.acDisconnectExecute(nil);
     Check((RpcObj.ConnectionGeneration <> Generation) and not RpcObj.CanEditFiles(7), 'stale connection');

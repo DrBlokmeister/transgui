@@ -140,12 +140,12 @@ procedure TMainForm.PopulateSmartMenus(Sender: TObject);
     Section:=SmartSection(ColumnsOnly);
     Keys:=TStringList.Create;
     try
-      Ini.ReadSection(Section, Keys);
+      ReadViewIDs(Ini, Section, Keys);
       if Keys.Count = 0 then exit;
       AddItem(Menu, '-', nil);
       DeleteMenu:=AddItem(Menu, svDelete, nil);
       for I:=0 to Keys.Count - 1 do begin
-        if not TryStrToInt(Keys[I], ID) or (ID < 1) then continue;
+        ID:=StrToInt(Keys[I]);
         Title:=StringReplace(Ini.ReadString(Section, Keys[I], ''), '&', '&&', [rfReplaceAll]);
         AddItem(Menu, Title, @OpenSmartView, ID).Enabled:=gTorrents.Enabled;
         AddItem(DeleteMenu, Title, @DeleteSmartView, ID);
@@ -179,7 +179,7 @@ begin
   if (Title = '') or (Title = '-') then exit;
   Names:=TStringList.Create;
   try
-    Ini.ReadSection(Section, Names);
+    ReadViewIDs(Ini, Section, Names);
     ID:=1;
     while Names.IndexOf(IntToStr(ID)) >= 0 do Inc(ID);
     Key:=IntToStr(ID);
@@ -256,7 +256,7 @@ begin
   Key:=IntToStr(TMenuItem(Sender).Tag);
   Title:=Ini.ReadString(Section, Key, '');
   if MessageDlg(Format(svDeleteConfirm, [Title]), mtConfirmation, mbYesNo, 0, mbNo) <> mrYes then exit;
-  Ini.EraseSection(Section + '.' + Key);
+  DeleteViewLayout(Ini, Section + '.' + Key);
   Ini.DeleteKey(Section, Key);
 end;
 

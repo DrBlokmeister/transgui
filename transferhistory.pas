@@ -121,7 +121,6 @@ begin
   FLog.Style:=lbOwnerDrawFixed;
   FLog.ItemHeight:=Max(22, Abs(Font.Height)+10);
   FLog.OnDrawItem:=@DrawLogItem;
-  FLog.ScrollWidth:=1200;
   DoubleBuffered:=True;
   ChangeMode(nil);
 end;
@@ -174,6 +173,7 @@ procedure TTransferHistory.Reset;
 begin
   while FCount > 0 do DropOldest;
   FLog.Clear;
+  FLog.ScrollWidth:=0;
   SelectTorrent(0, '');
   FChart.Invalidate;
 end;
@@ -181,13 +181,21 @@ end;
 procedure TTransferHistory.AddEvent(const What: string; const Subject: string);
 var
   S: string;
+  OldTop, LineWidth: Integer;
 begin
   S:=FormatDateTime('hh:nn:ss', Now) + '     ' + What;
   if Subject <> '' then S:=S + '     ' + Subject;
   S:=StringReplace(StringReplace(S, #10, ' ', [rfReplaceAll]), #13, ' ', [rfReplaceAll]);
+  // Keep the entry being read in view, even without an explicit selection.
+  // A fixed scroll extent truncates long torrent names on scaled displays.
+  OldTop:=FLog.TopIndex;
+  FLog.Canvas.Font.Assign(FLog.Font);
+  LineWidth:=FLog.Canvas.TextWidth(S) + 16;
+  if LineWidth > FLog.ScrollWidth then FLog.ScrollWidth:=LineWidth;
   FLog.Items.Insert(0, S);
   if FLog.Items.Count > ActivityCapacity then FLog.Items.Delete(ActivityCapacity);
-  if FLog.ItemIndex < 1 then FLog.TopIndex:=0;
+  if OldTop > 0 then FLog.TopIndex:=Min(OldTop + 1, FLog.Count - 1)
+  else FLog.TopIndex:=0;
 end;
 
 procedure TTransferHistory.Sample(const Rows: TSearchRows);

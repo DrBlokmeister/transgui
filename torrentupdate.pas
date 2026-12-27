@@ -149,21 +149,23 @@ var
   I, IdCol, ErrorCol, StatusCol, Id: Integer;
 begin
   Result:=False;
+  FreeAndNil(Ids);
   if (Previous.Count = 0) or (Table.Count <> Previous.Count + 1) then exit;
   if not (Table[0] is TJSONArray) then exit;
   Header:=Table.Arrays[0];
   IdCol:=-1;
   ErrorCol:=-1;
   StatusCol:=-1;
-  for I:=0 to Header.Count - 1 do
+  for I:=0 to Header.Count - 1 do begin
+    if not (Header[I] is TJSONString) then exit;
     case Header.Strings[I] of
       'id': IdCol:=I;
       'errorString': ErrorCol:=I;
       'status': StatusCol:=I;
       'trackerStats': exit;
     end;
+  end;
   if (IdCol < 0) or (ErrorCol < 0) or (StatusCol < 0) then exit;
-  FreeAndNil(Ids);
   Ids:=TJSONArray.Create;
   SetLength(FTargets, MaxTargets);
   for I:=0 to Previous.Count - 1 do begin
@@ -171,6 +173,8 @@ begin
     Row:=Table.Arrays[I + 1];
     Obj:=Previous.Objects[I];
     if Row.Count <> Header.Count then exit;
+    if not (Row[IdCol] is TJSONNumber) or not (Row[StatusCol] is TJSONNumber) or
+       not (Row[ErrorCol] is TJSONString) then exit;
     Id:=Row.Integers[IdCol];
     if Id <> Obj.Integers['id'] then exit;
     // A long-lived warning can affect hundreds of rows. Prioritize transitions,
@@ -186,6 +190,30 @@ begin
 end;
 
 function TTrackerProbe.Matches(Rows: TJSONArray): Boolean;
+
+  function UsableStats(Stats: TJSONArray): Boolean;
+  var
+    K: Integer;
+    Tracker: TJSONObject;
+  begin
+    Result:=False;
+    if Stats = nil then exit;
+    // Validate the fields read by the grid before replacing the cached
+    // tracker subtree. An empty array is valid for a trackerless torrent.
+    for K:=0 to Stats.Count - 1 do begin
+      if not (Stats[K] is TJSONObject) then exit;
+      Tracker:=Stats.Objects[K];
+      if (Tracker.Find('hasAnnounced', jtBoolean) = nil) or
+         (Tracker.Find('lastAnnounceSucceeded', jtBoolean) = nil) or
+         (Tracker.Find('lastAnnounceResult', jtString) = nil) then exit;
+      if (K = 0) and ((Tracker.Find('announce', jtString) = nil) or
+        (Tracker.Find('announceState', jtNumber) = nil) or
+        (Tracker.Find('seederCount', jtNumber) = nil) or
+        (Tracker.Find('leecherCount', jtNumber) = nil)) then exit;
+    end;
+    Result:=True;
+  end;
+
 var
   I, J: Integer;
 begin
@@ -196,7 +224,7 @@ begin
   for I:=0 to Ids.Count - 1 do begin
     J:=I;
     while (J < Rows.Count) and (Rows.Objects[J].Get('id', -1) <> Ids.Integers[I]) do Inc(J);
-    if (J = Rows.Count) or not (Rows.Objects[J].Find('trackerStats') is TJSONArray) then exit;
+    if (J = Rows.Count) or not UsableStats(Rows.Objects[J].Get('trackerStats', TJSONArray(nil))) then exit;
     if I <> J then Rows.Exchange(I, J);
   end;
   Result:=True;

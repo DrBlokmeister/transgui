@@ -318,6 +318,7 @@ end;
 function TRpcThread.CheckCommand: Boolean;
 var
   I, TimeOut: Integer;
+  CheckTime: QWord;
   Candidate: TRpcCommand;
   Probe, Reply: TJSONObject;
   Checking: Boolean;
@@ -345,11 +346,12 @@ begin
   try
     try
       if Checking then begin
-        if GetTickCount64 >= FCommand.Deadline then
+        CheckTime:=GetTickCount64;
+        if CheckTime >= FCommand.Deadline then
           FCommand.ErrorText:=sMoveUnconfirmed
         else begin
           Probe:=FCommand.MoveQuery;
-          TimeOut:=FCommand.Deadline - GetTickCount64;
+          TimeOut:=FCommand.Deadline - CheckTime;
           if TimeOut > 3000 then TimeOut:=3000;
           if TimeOut < 1 then TimeOut:=1;
           Reply:=FRpc.SendRequest(Probe, True, TimeOut, nil, @FCommand.ErrorText);
@@ -575,6 +577,7 @@ procedure TRpcThread.DoFillFilesList;
 var
   t: TJSONObject;
   dir: widestring;
+  Files, Priorities, Wanted: TJSONArray;
 begin
   if not CurrentDetails or (MainForm.lvFiles.Tag <> 0) then exit;
   FRpc.FFilesGeneration:=0;
@@ -583,11 +586,19 @@ begin
     exit;
   end;
   t:=ResultData as TJSONObject;
+  Files:=t.Get('files', TJSONArray(nil));
+  Priorities:=t.Get('priorities', TJSONArray(nil));
+  Wanted:=t.Get('wanted', TJSONArray(nil));
+  if (Files = nil) or (Priorities = nil) or (Wanted = nil) or
+     (Priorities.Count <> Files.Count) or (Wanted.Count <> Files.Count) then begin
+    MainForm.ClearDetailsInfo;
+    exit;
+  end;
   if RpcObj.RPCVersion >= 4 then
-    dir:=widestring(t.Strings['downloadDir'])
+    dir:=widestring(t.Get('downloadDir', ''))
   else
     dir:='';
-  MainForm.FillFilesList(t.Integers['id'], t.Arrays['files'], t.Arrays['priorities'], t.Arrays['wanted'], dir);
+  MainForm.FillFilesList(t.Integers['id'], Files, Priorities, Wanted, dir);
   FRpc.FFilesGeneration:=FDetailGeneration;
 end;
 
@@ -611,6 +622,7 @@ end;
 
 procedure TRpcThread.DoFillSessionInfo;
 begin
+  if Terminated or (FRpc.RpcThread <> Self) then exit;
   MainForm.FillSessionInfo(ResultData as TJSONObject);
 end;
 
@@ -726,6 +738,7 @@ var
   Started, SynchronizeStarted: QWord;
   FullInfo, Merged, Slim: Boolean;
   RawTable: TJSONObject;
+  SlimTable: TJSONArray;
 
   function RequestList(IncludeTrackers: Boolean): TJSONObject;
   var
@@ -771,31 +784,35 @@ begin
 
     // Keep counters, paths, status, labels and errors authoritative on every poll.
     // Reconcile all trackers every sixth poll or sooner at long intervals.
+    // An empty list cannot supply cached tracker columns. One full request
+    // also discovers the first new torrent without an immediate second trip.
     Slim:=FAdaptiveTrackerRefresh and (FRpc.RPCVersion >= 16) and FPreviousTable and
-      (FPrevious <> nil) and not FullInfo and (FLastTrackerPoll <> 0) and
+      (FPrevious <> nil) and (FPrevious.Arrays['torrents'].Count > 0) and
+      not FullInfo and (FLastTrackerPoll <> 0) and
       (FSlimPolls < 5) and (GetTickCount64 - FLastTrackerPoll < 30000);
     FApplied:=False;
     // Identical slim bytes say nothing about the selected torrent's tracker.
     if Slim then FCache.Previous:='';
     args:=RequestList(not Slim);
-    if Slim and (args <> nil) and (args.Arrays['torrents'].Count > 0) and
-       (args.Arrays['torrents'][0] is TJSONArray) then begin
-      // Some RPC proxies return a complete schema regardless of requested fields.
-      for i:=0 to args.Arrays['torrents'].Arrays[0].Count - 1 do
-        if args.Arrays['torrents'].Arrays[0].Strings[i] = 'trackerStats' then begin
-          Slim:=False;
-          FAdaptiveTrackerRefresh:=False;
-          break;
-        end;
-    end;
     if Slim and (args <> nil) and not Terminated then begin
       try
-        Merged:=MergeSlimList(args.Arrays['torrents']);
+        SlimTable:=args.Get('torrents', TJSONArray(nil));
+        if (SlimTable <> nil) and (SlimTable.Count > 0) and (SlimTable[0] is TJSONArray) then begin
+          // Some RPC proxies return a complete schema regardless of requested fields.
+          for i:=0 to SlimTable.Arrays[0].Count - 1 do
+            if (SlimTable.Arrays[0][i] is TJSONString) and
+               (SlimTable.Arrays[0].Strings[i] = 'trackerStats') then begin
+              Slim:=False;
+              FAdaptiveTrackerRefresh:=False;
+              break;
+            end;
+          if Slim then Merged:=MergeSlimList(SlimTable);
+        end;
       except
         args.Free;
         raise;
       end;
-      if not Merged and not Terminated then begin
+      if Slim and not Merged and not Terminated then begin
         FreeAndNil(args);
         Slim:=False;
         args:=RequestList(True);
@@ -1111,24 +1128,35 @@ var
   decomp : TGzipDecompressionStream;
 begin
   decomp:=TGzipDecompressionStream.create(source);
-  Result:=TMemoryStream.create;
-  repeat
-    numRead:=decomp.read(buf,sizeof(buf));
-    Result.Write(buf,numRead);
-  until numRead < sizeof(buf);
-  Result.Position:=0;
-  decomp.Free;
+  try
+    Result:=TMemoryStream.Create;
+    try
+      repeat
+        numRead:=decomp.Read(buf, SizeOf(buf));
+        if numRead > 0 then Result.WriteBuffer(buf, numRead);
+      until numRead < SizeOf(buf);
+      Result.Position:=0;
+    except
+      Result.Free;
+      raise;
+    end;
+  finally
+    decomp.Free;
+  end;
 end;
 
 function CreateJsonParser(serverResp : THTTPSend): TJSONParser;
 var decompressed : TMemoryStream;
 begin
-  if serverResp.Headers.IndexOf('Content-Encoding: gzip') <> -1 then
+  if SameText(Trim(serverResp.Headers.Values['Content-Encoding']), 'gzip') then
   begin
     { need to fully decompress as the parser relies on a working Seek() }
     decompressed:=DecompressGzipContent(serverResp.Document);
-    Result:=TJSONParser.Create(decompressed, [joUTF8]);
-    decompressed.Free;
+    try
+      Result:=TJSONParser.Create(decompressed, [joUTF8]);
+    finally
+      decompressed.Free;
+    end;
   end
   else
   begin
@@ -1278,13 +1306,13 @@ begin
             break;
           end;
         end;
-        jp:=CreateJsonParser(Http);
-        Http.Document.Clear;
-        HttpLock.Leave;
-        locked:=False;
-        RequestStartTime:=0;
         try
+          jp:=CreateJsonParser(Http);
           try
+            Http.Document.Clear;
+            HttpLock.Leave;
+            locked:=False;
+            RequestStartTime:=0;
             ParseStarted:=TimingStart;
             obj:=jp.Parse;
             TimingLog(Format('RPC JSON parse: %d ms', [TimingElapsed(ParseStarted)]));
@@ -1301,7 +1329,8 @@ begin
         try
           if obj is TJSONObject then begin
             res:=obj as TJSONObject;
-            s:=res.Strings['result'];
+            if res.Find('result') is TJSONString then s:=res.Strings['result']
+            else s:='';
             if AnsiCompareText(s, 'success') <> 0 then begin
               if Trim(s) = '' then
                 s:='Unknown error.';
@@ -1309,7 +1338,7 @@ begin
             end
             else begin
               if ReturnArguments then begin
-                Result:=res.Objects['arguments'];
+                Result:=res.Get('arguments', TJSONObject(nil));
                 if Result = nil then
                   RequestError('Arguments object not found.')
                 else begin

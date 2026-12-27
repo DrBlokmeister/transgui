@@ -29,6 +29,7 @@ type
     FCountText: string;
     FSidebarWidth, FOverflowIndex, FFocus: Integer;
     FOverflow: TPopupMenu;
+    FMenuCurrent: Boolean;
     procedure SetSidebarWidth(Value: Integer);
     procedure ActivateChip(Index: Integer);
     procedure RemoveFromMenu(Sender: TObject);
@@ -191,7 +192,7 @@ begin
       C.Pen.Width:=1;
     end;
   end
-  else if X - R.Left >= Padding * 3 then begin
+  else if (X - R.Left >= Padding * 3) and (P.Rule <> P.Accent) then begin
     H:=Max(2, Padding div 2);
     C.Brush.Color:=P.Rule;
     C.FillRect(R.Left, Mid-H, X, Mid+H);
@@ -321,6 +322,7 @@ begin
     if I = Length(Value) then exit;
   end;
   FChips:=Value;
+  FMenuCurrent:=False;
   SetLength(FRects, 0);
   FFocus:=0;
   TabStop:=Length(FChips) > 0;
@@ -332,6 +334,7 @@ var
   I, Gap, X, Limit, W, Cross, Mid: Integer;
   R: TRect;
   S: string;
+  ChipInk: TColor;
 begin
   Canvas.Font:=Font;
   Gap:=Max(3, Height div 6);
@@ -352,12 +355,15 @@ begin
   if Length(FChips) > 0 then Limit:=Max(X + 9*Gap, Limit);
   DrawViewText(Canvas, Rect(Limit,0,Width-2*Gap,Height), FCountText, Palette.Muted, taRightJustify);
   FOverflowIndex:=-1;
+  if Palette.Selection = clHighlight then ChipInk:=clHighlightText
+  else ChipInk:=Palette.Accent;
   SetLength(FRects, Length(FChips));
   for I:=0 to High(FChips) do begin
     S:=FChips[I].Text;
     W:=Min(Canvas.TextWidth(S)+7*Gap, 36*Gap);
     if (X + W > Limit) or ((I < High(FChips)) and (X+W+10*Gap > Limit)) then begin
       FOverflowIndex:=I;
+      FFocus:=Min(FFocus, I);
       S:='+' + IntToStr(Length(FChips)-I);
       W:=Min(Limit-X, Canvas.TextWidth(S)+4*Gap);
     end;
@@ -370,12 +376,12 @@ begin
     InflateRect(R, -Gap, 0);
     if FOverflowIndex < 0 then begin
       Cross:=R.Right-2*Gap;
-      Canvas.Pen.Color:=Palette.Accent;
+      Canvas.Pen.Color:=ChipInk;
       Canvas.Line(Cross-Gap, Mid-Gap, Cross+Gap+1, Mid+Gap+1);
       Canvas.Line(Cross-Gap, Mid+Gap, Cross+Gap+1, Mid-Gap-1);
       Dec(R.Right, 4*Gap);
     end;
-    DrawViewText(Canvas, R, S, Palette.Accent, taCenter);
+    DrawViewText(Canvas, R, S, ChipInk, taCenter);
     if FOverflowIndex >= 0 then begin
       SetLength(FRects, I+1);
       break;
@@ -386,7 +392,8 @@ end;
 
 procedure TFilterStrip.RemoveFromMenu(Sender: TObject);
 begin
-  if Assigned(OnRemove) then OnRemove(TMenuItem(Sender).Tag);
+  // A refresh while this menu is open may have reordered sidebar rows.
+  if FMenuCurrent and Assigned(OnRemove) then OnRemove(TMenuItem(Sender).Tag);
 end;
 
 procedure TFilterStrip.ActivateChip(Index: Integer);
@@ -407,6 +414,7 @@ begin
       FOverflow.Items.Add(Item);
     end;
     Pt:=ClientToScreen(Point(FRects[Index].Left, Height));
+    FMenuCurrent:=True;
     FOverflow.PopUp(Pt.X, Pt.Y);
   end
   else if Assigned(OnRemove) then OnRemove(FChips[Index].Row);

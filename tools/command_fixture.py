@@ -26,6 +26,9 @@ class CommandFixture:
                 time.sleep(0.25)
             row = {"id": ids[0], "downloadDir": "/data", "priorities": [0], "wanted": [1],
                    "files": [{"name": "sample.bin", "length": 1000, "bytesCompleted": 500}]}
+            if ids == [8]:
+                row["priorities"] = []
+                (self.home / "partial-files").touch()
             rows = [list(row), list(row.values())] if args.get("format") == "table" else [row]
             return response({"torrents": rows})
         if method in {"torrent-start", "torrent-stop", "torrent-set-location"}:

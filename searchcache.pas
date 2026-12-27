@@ -15,12 +15,24 @@ type
   end;
   TSearchRows = array of TSearchRow;
 
+function SameLabels(Cached: TJSONArray; Incoming: TJSONData): Boolean;
 procedure ResizeSearchRows(var Rows: TSearchRows; Count: Integer);
 procedure CacheSearchRow(var Row: TSearchRow; const Name: string; Data: TJSONObject);
 
 implementation
 
 uses SysUtils, LazUTF8;
+
+function SameLabels(Cached: TJSONArray; Incoming: TJSONData): Boolean;
+var
+  I: Integer;
+begin
+  if not (Incoming is TJSONArray) then exit(Cached = nil);
+  if (Cached = nil) or (Cached.Count <> Incoming.Count) then exit(False);
+  for I:=0 to Cached.Count-1 do
+    if Cached.Strings[I] <> TJSONArray(Incoming).Strings[I] then exit(False);
+  Result:=True;
+end;
 
 procedure ResizeSearchRows(var Rows: TSearchRows; Count: Integer);
 var

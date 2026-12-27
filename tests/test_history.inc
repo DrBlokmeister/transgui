@@ -30,7 +30,11 @@ begin
   for I:=1 to ActivityCapacity+1 do Tab.AddEvent(shAdded, IntToStr(I));
   Check((Tab.Log.Count = ActivityCapacity) and (Pos(IntToStr(ActivityCapacity+1),
     Tab.Log.Items[0]) > 0), 'activity limit');
+  Tab.AddEvent(shAdded, StringOfChar('W', 220));
+  Check(Tab.Log.ScrollWidth >= Tab.Log.Canvas.TextWidth(Tab.Log.Items[0]),
+    'long activity entry clipped horizontally');
   Tab.Reset;
+  Check(Tab.Log.ScrollWidth = 0, 'old log width retained on reset');
   T:=Now;
   for I:=0 to 120 do begin
     Values[0].Up:=Round(420000+105000*Sin(I*0.15)+12500*(I mod 4));

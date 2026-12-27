@@ -5,7 +5,7 @@ unit SmartViews;
 interface
 
 uses
-  Classes, SysUtils, fpjson, SearchCache, TorrentFilter;
+  Classes, SysUtils, IniFiles, fpjson, SearchCache, TorrentFilter;
 
 resourcestring
   svHosts = 'Tracker hosts';
@@ -79,6 +79,7 @@ type
     AsOf: Int64;
   end;
 
+function TrackerHost(URL: string): string;
 function TrackerHosts(const Rows: TSearchRows): TStringList;
 function TrackerHealth(const Row: TSearchRow): string;
 function TrackerIssue(const Row: TSearchRow): Boolean;
@@ -87,6 +88,8 @@ function MatchSearch(const Query: TSmartQuery; const Row: TSearchRow;
   const Data: TSearchData): Boolean;
 function EncodeView(const Text: string; const Keys: TSmartKeyList): string;
 function DecodeView(const Source: string; out Text: string; out Keys: TSmartKeyList): Boolean;
+procedure ReadViewIDs(Settings: TCustomIniFile; const Section: string; IDs: TStrings);
+procedure DeleteViewLayout(Settings: TCustomIniFile; const Section: string);
 function EditedLabels(Current: TJSONArray; Input: TStrings; Mode: TLabelMode): TJSONArray;
 function LabelRequests(Rows: TJSONArray; Input: TStrings; Mode: TLabelMode;
   out Changed: Integer; out Preview: string): TJSONArray;
@@ -160,7 +163,7 @@ begin
   if (I > 0) and (I > Pos(']', URL)) then SetLength(URL, I - 1);
   for I:=1 to Length(URL) do
     if URL[I] in [#0..' ', '"', '\'] then exit('');
-  Result:=UTF8UpperCase(URL);
+  Result:=URL;
 end;
 
 function CompareHosts(List: TStringList; A, B: Integer): Integer;
@@ -302,7 +305,9 @@ begin
           end;
           if Field = sfPath then Query.NeedsPath:=True;
           if Field = sfStatus then Query.NeedsStatus:=True;
-          if Field in [sfRatio, sfSize, sfIdle, sfHealth, sfStatus, sfTracker, sfFailedHost] then
+          // A single label containing a comma can render identically to two
+          // labels. Compare structured label matches even when the cell is unchanged.
+          if Field in [sfRatio, sfSize, sfIdle, sfHealth, sfStatus, sfTracker, sfFailedHost, sfLabel] then
             Query.Dynamic:=True;
           break;
         end;
@@ -346,7 +351,7 @@ begin
         for I:=0 to Row.Trackers.Count - 1 do begin
           Tracker:=Row.Trackers.Objects[I];
           if (Term.Field = sfFailedHost) and (TrackerState(Tracker) <> tsFailed) then continue;
-          Host:=TrackerHost(Tracker.Get('announce', ''));
+          Host:=UTF8UpperCase(TrackerHost(Tracker.Get('announce', '')));
           if S[1] = '=' then begin
             if (Host <> '') and (S = '='+Host) then exit(True);
           end
@@ -410,6 +415,45 @@ begin
   Result:=True;
 end;
 
+// SavedViews.Office.1 can contain both the layout for view 1 on Office
+// and the list of view names on a separate connection called Office.1.
+// Only numeric keys belong to that list. Column presets use the same format.
+function IsViewID(const Key: string): Boolean;
+var
+  ID: Integer;
+begin
+  Result:=TryStrToInt(Key, ID) and (ID > 0) and (Key = IntToStr(ID));
+end;
+
+procedure ReadViewIDs(Settings: TCustomIniFile; const Section: string; IDs: TStrings);
+var
+  I: Integer;
+begin
+  Settings.ReadSection(Section, IDs);
+  for I:=IDs.Count - 1 downto 0 do
+    if not IsViewID(IDs[I]) then IDs.Delete(I);
+end;
+
+procedure DeleteViewLayout(Settings: TCustomIniFile; const Section: string);
+var
+  Keys: TStringList;
+  I: Integer;
+begin
+  Keys:=TStringList.Create;
+  try
+    ReadViewIDs(Settings, Section, Keys);
+    if Keys.Count = 0 then begin
+      Settings.EraseSection(Section);
+      exit;
+    end;
+    Settings.ReadSection(Section, Keys);
+    for I:=0 to Keys.Count - 1 do
+      if not IsViewID(Keys[I]) then Settings.DeleteKey(Section, Keys[I]);
+  finally
+    Keys.Free;
+  end;
+end;
+
 function EncodeView(const Text: string; const Keys: TSmartKeyList): string;
 var
   Values: TJSONArray;
@@ -443,7 +487,9 @@ begin
       for I:=1 to Values.Count - 1 do begin
         if not (Values.Items[I] is TJSONArray) then exit;
         Pair:=TJSONArray(Values.Items[I]);
-        if (Pair.Count <> 2) or (Pair[0].JSONType <> jtNumber) or
+        // AsInteger rounds JSON floats and narrows 64-bit numbers. Reject
+        // malformed keys before they can select a different filter group.
+        if (Pair.Count <> 2) or not (Pair[0] is TJSONIntegerNumber) or
           (Pair[1].JSONType <> jtString) then exit;
         K:=Pair.Integers[0];
         if (K < Ord(Low(TGroupKind))) or (K > Ord(High(TGroupKind))) then exit;

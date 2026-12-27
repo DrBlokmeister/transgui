@@ -134,11 +134,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", nargs="+", type=Path)
     parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--paired", action="store_true",
+                        help="Measure two adaptive-capable builds in both modes, then in reverse order.")
     parser.add_argument("--samples", type=int, default=12)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.samples < 6 or args.samples % 6:
         parser.error("Use a multiple of six intervals to include complete refresh cycles.")
+    if args.paired and (len(args.baseline) != 1 or not args.candidate):
+        parser.error("--paired requires one baseline and one --candidate.")
     reports = []
     with ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as srv:
         srv.rows, srv.debug, srv.background = fixture(1877), None, True
@@ -152,7 +156,10 @@ def main():
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             runs = [(exe, False) for exe in args.baseline]
-            if args.candidate:
+            if args.paired:
+                runs.extend([(args.candidate, False), (args.candidate, True), (args.baseline[0], True)])
+                runs += runs[::-1]
+            elif args.candidate:
                 runs.extend([(args.candidate, False), (args.candidate, True)])
             for exe, adaptive in runs:
                 report = benchmark(exe, srv, args.samples, adaptive)
